@@ -30,7 +30,11 @@ ohos_prebuilt_etc("init.uis7885.usb.cfg") {
 }
 
 ohos_prebuilt_etc("fstab.uis7885") {
-  source = "fstab.uis7885"
+  if (erofs_enable) {
+    source = "erofs/fstab.uis7885"
+  } else {
+    source = "fstab.uis7885"
+  }
   part_name = "device_wukong100"
   subsystem_name = "device_wukong100"
   install_images = [ vendor_base_dir ]
@@ -57,8 +61,8 @@ group("init_configs") {
   deps = [
     ":fstab.uis7885",
     ":init.uis7885.cfg",
-    ":init.uis7885.usb.cfg",
     ":init.uis7885.gnss.cfg",
-    ":insmod_modules.sh"
+    ":init.uis7885.usb.cfg",
+    ":insmod_modules.sh",
   ]
 }

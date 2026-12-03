@@ -20,11 +20,18 @@ ROOT_BUILD_DIR=${3}
 ROOT_DIR=${ROOT_BUILD_DIR}/../..
 export PRODUCT_PATH=vendor/revoview/${2}
 export TARGET_BUILD_VARIANT=${4}
+# GN always supplies this argument; a direct script invocation defaults to ext4.
+case "${5:-erofs_enable=false}" in
+    erofs_enable=true) EROFS_ENABLE=true ;;
+    erofs_enable=false) EROFS_ENABLE=false ;;
+    *) echo "Invalid EROFS build argument: ${5}" >&2; exit 1 ;;
+esac
 
 KERNEL_SRC_TMP_PATH=${ROOT_BUILD_DIR}/kernel/src_tmp/linux-6.6
 KERNEL_SOURCE=${ROOT_DIR}/kernel/linux/linux-6.6
 KERNEL_PATCH_PATH=${ROOT_DIR}/kernel/linux/patches/linux-6.6
 KERNEL_PATCH=${ROOT_DIR}/kernel/linux/patches/linux-6.6/p7885_patch/kernel.patch
+EROFS_PATCH=${ROOT_DIR}/${PRODUCT_PATH}/overlay_config/erofs.patch
 HDF_PATCH=${ROOT_DIR}/device/board/revoview/${2}/kernel
 FIRMWARE_PATCH=${ROOT_DIR}/device/board/revoview/${2}/kernel
 HCS_HCB=${ROOT_DIR}/${PRODUCT_PATH}/hdf_config/khdf/hdf_hcs.hcb
@@ -69,6 +76,11 @@ mkdir -p ${KERNEL_SRC_TMP_PATH}/mkboot/dist
 
 #kernel patch
     patch -p1 < ${KERNEL_PATCH}
+
+# Apply the product EROFS bootargs after the unmodified platform patch.
+if [ "${EROFS_ENABLE}" = true ]; then
+    patch --batch --forward --fuzz=0 -p1 < "${EROFS_PATCH}"
+fi
 
 #HDF patch
 bash ${ROOT_DIR}/drivers/hdf_core/adapter/khdf/linux/patch_hdf.sh ${ROOT_DIR} ${KERNEL_SRC_TMP_PATH} ${HDF_PATCH} wukong100
