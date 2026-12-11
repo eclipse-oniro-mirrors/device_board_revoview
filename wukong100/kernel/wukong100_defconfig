@@ -4730,7 +4730,8 @@ CONFIG_USB_DWC3_SPRD=y
 #
 # USB port drivers
 #
-# CONFIG_USB_SERIAL is not set
+CONFIG_USB_SERIAL=y
+CONFIG_USB_SERIAL_FTDI_SIO=y
 
 #
 # USB Miscellaneous drivers
