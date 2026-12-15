@@ -33,6 +33,7 @@ KERNEL_PATCH_PATH=${ROOT_DIR}/kernel/linux/patches/linux-6.6
 KERNEL_PATCH=${ROOT_DIR}/kernel/linux/patches/linux-6.6/p7885_patch/kernel.patch
 EROFS_PATCH=${ROOT_DIR}/${PRODUCT_PATH}/overlay_config/erofs.patch
 HDF_PATCH=${ROOT_DIR}/device/board/revoview/${2}/kernel
+KERNEL_INPUT_PATCH=${HDF_PATCH}/wukong100_patch/kernel_input.patch
 FIRMWARE_PATCH=${ROOT_DIR}/device/board/revoview/${2}/kernel
 HCS_HCB=${ROOT_DIR}/${PRODUCT_PATH}/hdf_config/khdf/hdf_hcs.hcb
 
@@ -84,6 +85,9 @@ fi
 
 #HDF patch
 bash ${ROOT_DIR}/drivers/hdf_core/adapter/khdf/linux/patch_hdf.sh ${ROOT_DIR} ${KERNEL_SRC_TMP_PATH} ${HDF_PATCH} wukong100
+
+# Apply input routing after the platform HDF integration.
+patch -p1 < "${KERNEL_INPUT_PATCH}"
 
     #update linux-6.6 kernel stdarg.h path to linux/stdarg.h
           sed -i 's/<stdarg.h>/<linux\/stdarg.h>/' ${KERNEL_SRC_TMP_PATH}/bounds_checking_function/include/securec.h
