@@ -28,6 +28,8 @@
 #include <camera.h>
 #endif
 
+class V4l2AdapterInterface;
+
 namespace OHOS::Camera {
 struct AdapterBuff {
     void* start;
@@ -41,6 +43,8 @@ struct AdapterBuff {
 class HosV4L2Buffers {
 public:
     HosV4L2Buffers(enum v4l2_memory memType, enum v4l2_buf_type bufferType);
+    // The caller keeps the adapter alive for the lifetime of this object.
+    HosV4L2Buffers(enum v4l2_memory memType, enum v4l2_buf_type bufferType, V4l2AdapterInterface* adapter);
     ~HosV4L2Buffers();
 
     RetCode V4L2ReqBuffers(int fd, int unsigned buffCont);
@@ -59,11 +63,13 @@ public:
     void ReSetBufCont();
 
 private:
+    V4l2AdapterInterface* adapter_;
     RetCode SetAdapterBuffer(int fd, struct v4l2_buffer &buf);
-    RetCode SetAdapterBuffer(int fd, struct v4l2_buffer &buf, const std::shared_ptr<FrameSpec>& frameSpec);
     void MakeInqueueBuffer(struct v4l2_buffer &buf, const std::shared_ptr<FrameSpec>& frameSpec);
     void SetInqueueBuffer(struct v4l2_buffer &buf, const std::shared_ptr<FrameSpec>& frameSpec);
     void SetMmapInqueueBuffer(struct v4l2_buffer &buf, const std::shared_ptr<FrameSpec>& frameSpec);
+    bool PrepareDequeuedFrame(const v4l2_buffer& buf, uint32_t bytesUsed, uint32_t offset, IBuffer& buffer);
+    bool CopyMappedFrame(uint32_t index, uint32_t bytesUsed, uint32_t offset, IBuffer& buffer);
 
 private:
     BufCallback dequeueBuffer_;
@@ -80,7 +86,6 @@ private:
 
     enum v4l2_memory memoryType_;
     enum v4l2_buf_type bufferType_;
-    int adapterBufferMapNum;
 };
 } // namespace OHOS::Camera
 #endif // HOS_CAMERA_V4L2_BUFFER_H

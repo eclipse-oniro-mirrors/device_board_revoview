@@ -29,10 +29,14 @@
 #include <camera.h>
 #endif
 
+class V4l2AdapterInterface;
+
 namespace OHOS::Camera {
 class HosFileFormat {
 public:
     HosFileFormat();
+    // The caller keeps the adapter alive for the lifetime of this object.
+    explicit HosFileFormat(V4l2AdapterInterface* adapter);
     ~HosFileFormat();
     RetCode V4L2GetFmt(int fd, DeviceFormat& format);
     RetCode V4L2SetFmt(int fd, DeviceFormat& format);
@@ -46,6 +50,7 @@ public:
     int V4L2SearchBufType(int fd);
 
 private:
+    V4l2AdapterInterface* adapter_;
     RetCode V4L2GetCapability(int fd, const std::string& dev_name, std::string& cameraId);
     void V4L2GetCurrentFormat(int fd, std::vector<DeviceFormat>& fmtDesc,
         struct v4l2_frmsizeenum &frmSize, struct v4l2_fmtdesc &enumFmtDesc);

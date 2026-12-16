@@ -26,10 +26,14 @@
 #include <camera.h>
 #endif
 
+class V4l2AdapterInterface;
+
 namespace OHOS::Camera {
 class HosV4L2Control {
 public:
     HosV4L2Control();
+    // The caller keeps the adapter alive for the lifetime of this object.
+    explicit HosV4L2Control(V4l2AdapterInterface* adapter);
     ~HosV4L2Control();
 
     void V4L2VidiocSCtrl (int fd, int ret, struct v4l2_ext_control* cList, int count);
@@ -42,6 +46,7 @@ public:
     RetCode V4L2GetCtrls(int fd, std::vector<DeviceControl>& control, const int numControls);
 
 private:
+    V4l2AdapterInterface* adapter_;
     void V4L2SetValue(int fd, std::vector<DeviceControl>& control, DeviceControl& ctrl,
         v4l2_queryctrl& qCtrl);
     int ExtControl(int fd, struct v4l2_queryctrl *ctrl);

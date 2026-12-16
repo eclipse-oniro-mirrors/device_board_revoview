@@ -15,17 +15,21 @@
 
 #include "v4l2_buffer.h"
 
+#include <limits>
 #include <sys/mman.h>
 
 #include "securec.h"
 #include "v4l2_dev.h"
 
 namespace OHOS::Camera {
-HosV4L2Buffers::HosV4L2Buffers(enum v4l2_memory memType,
-                               enum v4l2_buf_type bufferType)
-    : memoryType_(memType), bufferType_(bufferType)
+HosV4L2Buffers::HosV4L2Buffers(enum v4l2_memory memType, enum v4l2_buf_type bufferType)
+    : HosV4L2Buffers(memType, bufferType, HosV4L2Dev::v4l2Handle_)
 {
-    adapterBufferMapNum = 0;
+}
+
+HosV4L2Buffers::HosV4L2Buffers(enum v4l2_memory memType, enum v4l2_buf_type bufferType, V4l2AdapterInterface* adapter)
+    : adapter_(adapter), memoryType_(memType), bufferType_(bufferType)
+{
 }
 
 HosV4L2Buffers::~HosV4L2Buffers() {}
@@ -40,7 +44,7 @@ RetCode HosV4L2Buffers::V4L2ReqBuffers(int fd, int unsigned buffCont)
     req.type = bufferType_;
     req.memory = memoryType_;
 
-    if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
+    if (adapter_->ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
         CAMERA_LOGE("does not support memory mapping %{public}s\n",
                     strerror(errno));
         return RC_ERROR;
@@ -52,7 +56,7 @@ RetCode HosV4L2Buffers::V4L2ReqBuffers(int fd, int unsigned buffCont)
         req.count = 0;
         req.type = bufferType_;
         req.memory = memoryType_;
-        if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
+        if (adapter_->ioctl(fd, VIDIOC_REQBUFS, &req) < 0) {
             CAMERA_LOGE(
                 "V4L2ReqBuffers does not release buffer	%{public}s\n",
                 strerror(errno));
@@ -64,63 +68,30 @@ RetCode HosV4L2Buffers::V4L2ReqBuffers(int fd, int unsigned buffCont)
     return RC_OK;
 }
 
-RetCode HosV4L2Buffers::V4L2QueueBuffer(
-    int fd, const std::shared_ptr<FrameSpec>& frameSpec)
+RetCode HosV4L2Buffers::V4L2QueueBuffer(int fd, const std::shared_ptr<FrameSpec>& frameSpec)
 {
+    if (frameSpec == nullptr || frameSpec->buffer_ == nullptr) {
+        return RC_ERROR;
+    }
+
     struct v4l2_buffer buf = {};
     struct v4l2_plane planes[1] = {};
-
-    if (frameSpec == nullptr)
-        return RC_ERROR;
-
-    if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+    if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
         buf.m.planes = planes;
-
-    if (adapterBufferMapNum > 0) {
-        int32_t index = (uint32_t)frameSpec->buffer_->GetIndex();
-
-        auto findIf = adapterBufferMap_.find(index);
-        if (findIf != adapterBufferMap_.end()) {
-            if (findIf->second.userBufPtr == nullptr) {
-                findIf->second.userBufPtr = frameSpec->buffer_->GetVirAddress();
-                adapterBufferMapNum--;
-            }
-        }
     }
 
+    std::lock_guard<std::mutex> lock(bufferLock_);
+    const auto index = static_cast<uint32_t>(frameSpec->buffer_->GetIndex());
+    if (memoryType_ == V4L2_MEMORY_MMAP && adapterBufferMap_.count(index) == 0) {
+        return RC_ERROR;
+    }
     MakeInqueueBuffer(buf, frameSpec);
-
-    bufferLock_.lock();
-    auto itr = queueBuffers_.find(fd);
-    if (itr != queueBuffers_.end()) {
-        const int MAXBUFFER = 8;
-        while (itr->second.size() >= MAXBUFFER) {
-            bufferLock_.unlock();
-            const int DELAYTIME = 20000;
-            usleep(DELAYTIME);
-            bufferLock_.lock();
-        }
-        int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QBUF, &buf);
-        if (rc < 0) {
-            bufferLock_.unlock();
-            return RC_ERROR;
-        }
-        itr->second[buf.index] = frameSpec;
-        bufferLock_.unlock();
-    } else {
-        int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QBUF, &buf);
-        if (rc < 0) {
-            bufferLock_.unlock();
-            return RC_ERROR;
-        }
-        FrameMap frameMap;
-        frameMap.insert(std::make_pair(buf.index, frameSpec));
-        queueBuffers_.insert(std::make_pair(fd, frameMap));
-        bufferLock_.unlock();
+    if (adapter_->ioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+        CAMERA_LOGE("VIDIOC_QBUF failed: %{public}s", strerror(errno));
+        return RC_ERROR;
     }
-
-    bufCont++;
-
+    queueBuffers_[fd][buf.index] = frameSpec;
+    ++bufCont;
     return RC_OK;
 }
 
@@ -180,57 +151,110 @@ void HosV4L2Buffers::SetMmapInqueueBuffer(
     return;
 }
 
+static void SetFrameTimestamp(const timeval& timestamp, IBuffer& buffer)
+{
+    constexpr int64_t microsPerSecond = 1000000;
+    constexpr uint64_t nanosPerMicrosecond = 1000;
+    constexpr uint64_t nanosPerSecond = microsPerSecond * nanosPerMicrosecond;
+    if (timestamp.tv_sec < 0 || timestamp.tv_usec < 0 || timestamp.tv_usec >= microsPerSecond) {
+        return;
+    }
+
+    const auto seconds = static_cast<uint64_t>(timestamp.tv_sec);
+    const auto nanos = static_cast<uint64_t>(timestamp.tv_usec) * nanosPerMicrosecond;
+    if (seconds <= (std::numeric_limits<uint64_t>::max() - nanos) / nanosPerSecond) {
+        buffer.SetTimestamp(seconds * nanosPerSecond + nanos);
+    }
+}
+
+bool HosV4L2Buffers::CopyMappedFrame(uint32_t index, uint32_t bytesUsed, uint32_t offset, IBuffer& buffer)
+{
+    const auto mapping = adapterBufferMap_.find(index);
+    if (mapping == adapterBufferMap_.end()) {
+        return false;
+    }
+
+    const auto& mapped = mapping->second;
+    // Some built-in ISP drivers leave bytesused at zero for raw frames.
+    const uint32_t length = bytesUsed == 0 ? mapped.length : bytesUsed - offset;
+    auto* destination = buffer.GetVirAddress();
+    if (mapped.start == nullptr || mapped.start == MAP_FAILED || destination == nullptr ||
+        offset > mapped.length || length == 0 || length > mapped.length - offset || length > buffer.GetSize()) {
+        return false;
+    }
+    const auto* source = static_cast<const uint8_t*>(mapped.start) + offset;
+    return memcpy_s(destination, length, source, length) == EOK;
+}
+
+bool HosV4L2Buffers::PrepareDequeuedFrame(const v4l2_buffer& buf, uint32_t bytesUsed, uint32_t offset,
+    IBuffer& buffer)
+{
+    if ((buf.flags & V4L2_BUF_FLAG_ERROR) != 0 || bytesUsed < offset) {
+        return false;
+    }
+
+    const uint32_t length = bytesUsed - offset;
+    const auto maxFrameSize = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+    if (length > maxFrameSize || length > buffer.GetSize() ||
+        (length == 0 && adapter_ == &HosV4L2Dev::GetUvcAdapter())) {
+        return false;
+    }
+    if (memoryType_ == V4L2_MEMORY_MMAP && !CopyMappedFrame(buf.index, bytesUsed, offset, buffer)) {
+        return false;
+    }
+    buffer.SetEsFrameSize(static_cast<int32_t>(length));
+    SetFrameTimestamp(buf.timestamp, buffer);
+    return true;
+}
+
 RetCode HosV4L2Buffers::V4L2DequeueBuffer(int fd)
 {
     struct v4l2_buffer buf = {};
     struct v4l2_plane planes[1] = {};
-    if (bufCont < 1)
+    if (bufCont < 1) {
         return RC_ERROR;
+    }
     buf.type = bufferType_;
     buf.memory = memoryType_;
-    if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+    const bool multiplanar = bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (multiplanar) {
         buf.m.planes = planes;
         buf.length = 1;
     }
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_DQBUF, &buf);
-    CAMERA_LOGD("V4L2DequeueBuffer memoryType_  buf.index == %{public}d rc=%{public}d\n", buf.index, rc);
-    if (rc < 0)
+    if (adapter_->ioctl(fd, VIDIOC_DQBUF, &buf) < 0) {
         return RC_ERROR;
+    }
 
-    if (memoryType_ == V4L2_MEMORY_MMAP) {
-        if (adapterBufferMap_[buf.index].userBufPtr && adapterBufferMap_[buf.index].start) {
-            if (memcpy_s(adapterBufferMap_[buf.index].userBufPtr, adapterBufferMap_[buf.index].length,
-                         adapterBufferMap_[buf.index].start, adapterBufferMap_[buf.index].length) != 0) {
-                rc = RC_ERROR;
-            }
+    std::shared_ptr<FrameSpec> frame;
+    BufCallback callback;
+    {
+        std::lock_guard<std::mutex> lock(bufferLock_);
+        auto stream = queueBuffers_.find(fd);
+        if (stream == queueBuffers_.end()) {
+            return RC_ERROR;
+        }
+        auto queued = stream->second.find(buf.index);
+        if (queued == stream->second.end()) {
+            return RC_ERROR;
+        }
+        frame = queued->second;
+        stream->second.erase(queued);
+        --bufCont;
+        callback = dequeueBuffer_;
+
+        const uint32_t bytesUsed = multiplanar ? planes[0].bytesused : buf.bytesused;
+        const uint32_t offset = multiplanar ? planes[0].data_offset : 0;
+        auto& buffer = *frame->buffer_;
+        if (!PrepareDequeuedFrame(buf, bytesUsed, offset, buffer)) {
+            buffer.SetEsFrameSize(0);
+            buffer.SetBufferStatus(CAMERA_BUFFER_STATUS_DROP);
         }
     }
-    bufferLock_.lock();
-    auto IterMap = queueBuffers_.find(fd);
-    if (IterMap == queueBuffers_.end()) {
-        bufferLock_.unlock();
-        return RC_ERROR;
-    }
-    auto& bufferMap = IterMap->second;
-    auto Iter = bufferMap.find(buf.index);
-    if (Iter == bufferMap.end()) {
-        bufferLock_.unlock();
-        return RC_ERROR;
-    }
-    if (dequeueBuffer_ == nullptr) {
-        bufferMap.erase(Iter);
-        bufferLock_.unlock();
-        return RC_ERROR;
-    }
-    std::shared_ptr<FrameSpec> framebuff = Iter->second;
-    bufferMap.erase(Iter);
-    bufferLock_.unlock();
-    if (rc < 0)
-        framebuff->buffer_->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
 
-    dequeueBuffer_(framebuff);
-    bufCont--;
-    CAMERA_LOGD("V4L2DequeueBuffer success bufCont = %{public}d\n", bufCont.load());
+    if (callback == nullptr) {
+        return RC_ERROR;
+    }
+    callback(frame);
     return RC_OK;
 }
 
@@ -249,9 +273,9 @@ RetCode HosV4L2Buffers::V4L2AllocBuffer(int fd, int buffcont)
             buf.length = 1;
         }
 
-        if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
+        if (adapter_->ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
             CAMERA_LOGE(
-                "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_QUERYBUF "
+                "VIDIOC_QUERYBUF "
                 "buf.index = "
                 "%{public}d,failed: %{public}s\n",
                 i, strerror(errno));
@@ -270,7 +294,6 @@ RetCode HosV4L2Buffers::V4L2AllocBuffer(int fd, int buffcont)
             }
         }
     }
-    adapterBufferMapNum = buffcont;
     return RC_OK;
 }
 
@@ -281,7 +304,7 @@ RetCode HosV4L2Buffers::V4L2AllocBuffer(
     struct v4l2_plane planes[1] = {};
     CAMERA_LOGD("V4L2AllocBuffer\n");
 
-    if (frameSpec == nullptr) {
+    if (frameSpec == nullptr || frameSpec->buffer_ == nullptr) {
         CAMERA_LOGE("V4L2AllocBuffer frameSpec is NULL\n");
         return RC_ERROR;
     }
@@ -294,9 +317,9 @@ RetCode HosV4L2Buffers::V4L2AllocBuffer(
         buf.length = 1;
     }
 
-    if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
+    if (adapter_->ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_QUERYBUF failed: "
+            "VIDIOC_QUERYBUF failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
@@ -311,126 +334,60 @@ RetCode HosV4L2Buffers::V4L2AllocBuffer(
         return RC_ERROR;
     }
     if (memoryType_ == V4L2_MEMORY_MMAP) {
-        return SetAdapterBuffer(fd, buf, frameSpec);
+        return SetAdapterBuffer(fd, buf);
     }
     return RC_OK;
 }
 
 RetCode HosV4L2Buffers::SetAdapterBuffer(int fd, struct v4l2_buffer& buf)
 {
-    CAMERA_LOGD("HosV4L2Buffers::SetAdapterBuffer buf.index=%{public}d in.",
-                buf.index);
-    int32_t ret = 0;
-    int32_t index = buf.index;
-
-    auto findIf = adapterBufferMap_.find(index);
-    if (findIf == adapterBufferMap_.end()) {
-        AdapterBuffer adapterBuffer = {nullptr, 0, 0, nullptr, 0, 0};
-        adapterBufferMap_.insert(std::make_pair(index, adapterBuffer));
+    const bool multiplanar = bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    const uint32_t length = multiplanar ? buf.m.planes[0].length : buf.length;
+    const uint32_t offset = multiplanar ? buf.m.planes[0].m.mem_offset : buf.m.offset;
+    if (length == 0) {
+        return RC_ERROR;
     }
 
-    switch (memoryType_) {
-        case V4L2_MEMORY_MMAP:
-            if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-                adapterBufferMap_[index].length = buf.m.planes[0].length;
-                adapterBufferMap_[index].offset = buf.m.planes[0].m.mem_offset;
-            } else if ((bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE) |
-                       (bufferType_ == V4L2_BUF_TYPE_VIDEO_OUTPUT)) {
-                adapterBufferMap_[index].length = buf.length;
-                adapterBufferMap_[index].offset = buf.m.offset;
-            }
-            if (adapterBufferMap_[buf.index].start == nullptr) {
-                adapterBufferMap_[buf.index].start =
-                    HosV4L2Dev::v4l2Handle_->mmap(
-                        NULL, adapterBufferMap_[buf.index].length,
-                        PROT_READ | PROT_WRITE, bufferType_, fd,
-                        adapterBufferMap_[buf.index].offset);
-                if (adapterBufferMap_[buf.index].start == MAP_FAILED) {
-                    CAMERA_LOGE("SetAdapterBuffer mmap failed.");
-                    return RC_ERROR;
-                }
-            }
-            break;
-
-        default:
-            CAMERA_LOGE("Incorrect memoryType\n");
-            return RC_ERROR;
+    std::lock_guard<std::mutex> lock(bufferLock_);
+    const auto mapping = adapterBufferMap_.find(buf.index);
+    if (mapping != adapterBufferMap_.end()) {
+        const auto& mapped = mapping->second;
+        return mapped.length == length && mapped.offset == offset ? RC_OK : RC_ERROR;
     }
-
-    CAMERA_LOGD(
-        "HosV4L2Buffers::SetAdapterBuffer  buf.index=%{public}d     mazhw-mem2 "
-        ".adapterBufferMap_[buf.index].length = %{public}d ",
-        buf.index, adapterBufferMap_[buf.index].length);
-    return RC_OK;
-}
-
-RetCode HosV4L2Buffers::SetAdapterBuffer(
-    int fd, struct v4l2_buffer& buf,
-    const std::shared_ptr<FrameSpec>& frameSpec)
-{
-    CAMERA_LOGD("HosV4L2Buffers::SetAdapterBuffer in.");
-    int32_t ret = 0;
-    int32_t index = (uint32_t)frameSpec->buffer_->GetIndex();
-
-    auto findIf = adapterBufferMap_.find(index);
-    if (findIf == adapterBufferMap_.end()) {
-        AdapterBuffer adapterBuffer = {nullptr, 0, 0, nullptr, 0, 0};
-        adapterBufferMap_.insert(std::make_pair(index, adapterBuffer));
+    void* address = adapter_->mmap(nullptr, length, PROT_READ | PROT_WRITE, bufferType_, fd, offset);
+    if (address == MAP_FAILED || address == nullptr) {
+        CAMERA_LOGE("V4L2 mmap failed for index %{public}u", buf.index);
+        return RC_ERROR;
     }
-
-    adapterBufferMap_[index].userBufPtr = frameSpec->buffer_->GetVirAddress();
-
-    switch (memoryType_) {
-        case V4L2_MEMORY_MMAP:
-            if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-                adapterBufferMap_[index].length = buf.m.planes[0].length;
-                adapterBufferMap_[index].offset = buf.m.planes[0].m.mem_offset;
-            } else if (bufferType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-                adapterBufferMap_[index].length = buf.length;
-                adapterBufferMap_[index].offset = buf.m.offset;
-            }
-            if (adapterBufferMap_[buf.index].start == nullptr) {
-                adapterBufferMap_[buf.index].start =
-                    HosV4L2Dev::v4l2Handle_->mmap(
-                        NULL, adapterBufferMap_[buf.index].length,
-                        PROT_READ | PROT_WRITE, bufferType_, fd,
-                        adapterBufferMap_[buf.index].offset);
-                if (adapterBufferMap_[buf.index].start == MAP_FAILED) {
-                    CAMERA_LOGE("SetAdapterBuffer mmap failed.");
-                    return RC_ERROR;
-                }
-            }
-            break;
-
-        default:
-            CAMERA_LOGE("Incorrect memoryType\n");
-            return RC_ERROR;
-    }
-    CAMERA_LOGD("HosV4L2Buffers::SetAdapterBuffer out.");
+    adapterBufferMap_.emplace(buf.index, AdapterBuffer {address, length, offset, nullptr, 0, 0});
     return RC_OK;
 }
 
 RetCode HosV4L2Buffers::V4L2ReleaseBuffers(int fd)
 {
-    CAMERA_LOGE("HosV4L2Buffers::V4L2ReleaseBuffers\n");
-
-    bufferLock_.lock();
+    std::lock_guard<std::mutex> lock(bufferLock_);
     queueBuffers_.erase(fd);
-    bufferLock_.unlock();
-    for (auto& mem : adapterBufferMap_) {
-        if (mem.second.start) {
-            if (HosV4L2Dev::v4l2Handle_->munmap(mem.second.start,
-                                                mem.second.length) < 0) {
-            }
+    bufCont = 0;
+    // The ISP can retire its buffers during STREAMOFF. A failed lookup in
+    // the vendor adapter must not leave that address live for the next stream.
+    const bool nativeUvc = adapter_ == &HosV4L2Dev::GetUvcAdapter();
+    for (auto it = adapterBufferMap_.begin(); it != adapterBufferMap_.end();) {
+        const auto& mapped = it->second;
+        const int result = adapter_->munmap(mapped.start, mapped.length);
+        if (nativeUvc && result < 0) {
+            CAMERA_LOGE("V4L2 munmap failed for index %{public}u", it->first);
+            ++it;
+        } else {
+            it = adapterBufferMap_.erase(it);
         }
     }
-    adapterBufferMap_.clear();
-    return V4L2ReqBuffers(fd, 0);
+    return adapterBufferMap_.empty() ? V4L2ReqBuffers(fd, 0) : RC_ERROR;
 }
 
 void HosV4L2Buffers::SetV4L2BuffersCallback(BufCallback cb)
 {
     CAMERA_LOGD("HosV4L2Buffers::SetV4L2BuffersCallback OK.");
+    std::lock_guard<std::mutex> lock(bufferLock_);
     dequeueBuffer_ = cb;
 }
 

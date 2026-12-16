@@ -18,8 +18,10 @@ set -x
 # ${1} is root_build_dir from BUILD.gn
 echo root_build_dir give us '${1}'
 KERNEL_PATH=${1}/kernel/src_tmp/linux-6.6
+# Use the current packing script even when the kernel itself was not rebuilt.
+script_dir=$(cd "$(dirname "$0")" && pwd)
 
 cp -f ${1}/packages/phone/images/${2}.img ${KERNEL_PATH}/mkboot/dist/
 cd ${KERNEL_PATH}
 
-./make_boot.sh ${2}
+"${script_dir}/make_boot.sh" "${2}"

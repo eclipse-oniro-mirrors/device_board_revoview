@@ -14,9 +14,14 @@
  */
 
 #include "v4l2_dev.h"
-
+#include <cerrno>
+#include <chrono>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/prctl.h>
+#include <unistd.h>
 
 #include "securec.h"
 #define RECTREGION     200
@@ -61,12 +66,88 @@ V4l2AdapterInterface* HosV4L2Dev::CreateV4l2AdapterInterface()
     return v4l2Handle;
 }
 
+namespace {
+class NativeUvcAdapter final : public V4l2AdapterInterface {
+public:
+    int open(const char* path, int) override
+    {
+        return ::open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    }
+
+    long ioctl(int fd, unsigned long request, void* argument) override
+    {
+        return ::ioctl(fd, request, argument);
+    }
+
+    void* mmap(void* address, size_t length, int prot, int, int fd, off_t offset) override
+    {
+        return ::mmap(address, length, prot, MAP_SHARED, fd, offset);
+    }
+
+    int munmap(void* address, size_t length) override
+    {
+        return ::munmap(address, length);
+    }
+
+    int poll(struct pollfd* fds, nfds_t count, int timeout) override
+    {
+        return ::poll(fds, count, timeout);
+    }
+
+    int close(int fd) override
+    {
+        return ::close(fd);
+    }
+};
+
+bool FindCameraDevice(const std::string& cameraId, bool nativeUvc, std::string& path, int& fd)
+{
+    std::lock_guard<std::mutex> lock(HosV4L2Dev::deviceFdLock_);
+    const auto device = HosV4L2Dev::deviceMatch.find(cameraId);
+    if (device == HosV4L2Dev::deviceMatch.end()) {
+        CAMERA_LOGE("V4L2 device not found: %{public}s", cameraId.c_str());
+        return false;
+    }
+    path = device->second;
+    const auto opened = HosV4L2Dev::fdMatch.find(cameraId);
+    fd = nativeUvc && opened != HosV4L2Dev::fdMatch.end() ? opened->second : -1;
+    return true;
+}
+
+int RegisterCameraFd(const std::string& cameraId, const std::string& path, int fd)
+{
+    std::lock_guard<std::mutex> lock(HosV4L2Dev::deviceFdLock_);
+    const auto device = HosV4L2Dev::deviceMatch.find(cameraId);
+    if (device == HosV4L2Dev::deviceMatch.end() || device->second != path) {
+        return -1;
+    }
+    return HosV4L2Dev::fdMatch.emplace(cameraId, fd).first->second;
+}
+
+bool KeepCameraFd(const std::string& cameraId, const std::string& path, int fd, HosFileFormat& format)
+{
+    const int registered = RegisterCameraFd(cameraId, path, fd);
+    // Close a redundant open outside deviceFdLock_. Shared camera IDs keep the first descriptor.
+    if (registered != fd) {
+        format.V4L2CloseDevice(fd);
+    }
+    return registered >= 0;
+}
+} // namespace
+
+V4l2AdapterInterface& HosV4L2Dev::GetUvcAdapter()
+{
+    static NativeUvcAdapter adapter;
+    return adapter;
+}
+
 HosV4L2Dev::HosV4L2Dev() { currStartQueueBuffNum = 0; }
 
 HosV4L2Dev::~HosV4L2Dev() { currStartQueueBuffNum = 0; }
 
 int HosV4L2Dev::GetCurrentFd(const std::string& cameraID)
 {
+    std::lock_guard<std::mutex> lock(deviceFdLock_);
     auto itr = HosV4L2Dev::fdMatch.find(cameraID);
     if (itr == HosV4L2Dev::fdMatch.end()) {
         CAMERA_LOGE("error: GetCurrentFd no camera fd\n");
@@ -76,47 +157,55 @@ int HosV4L2Dev::GetCurrentFd(const std::string& cameraID)
     return itr->second;
 }
 
+void HosV4L2Dev::ConfigureAdapter(V4l2AdapterInterface* adapter, v4l2_buf_type type)
+{
+    if (adapter_ != adapter || bufferType_ != type) {
+        myControl_.reset();
+        myBuffers_.reset();
+        myStreams_.reset();
+    }
+    adapter_ = adapter;
+    useNativeUvc_ = adapter_ == &GetUvcAdapter();
+    bufferType_ = type;
+}
+
 RetCode HosV4L2Dev::start(const std::string& cameraID)
 {
+    const bool nativeUvc = cameraID.rfind("uvcvideo", 0) == 0;
+    auto* adapter = nativeUvc ? &GetUvcAdapter() : v4l2Handle_;
+    if (adapter == nullptr || (streamNumber_ > 0 && adapter != adapter_)) {
+        return RC_ERROR;
+    }
+
     std::string devName;
-    int fd = 0;
+    int fd = -1;
+    if (!FindCameraDevice(cameraID, nativeUvc, devName, fd)) {
+        return RC_ERROR;
+    }
+    if (fd >= 0 && useNativeUvc_ && myFileFormat_ != nullptr) {
+        return RC_OK;
+    }
 
-    CAMERA_LOGD("HosV4L2Dev::start enter %{public}s\n", cameraID.c_str());
-
-    if (myFileFormat_ == nullptr) {
-        myFileFormat_ = std::make_shared<HosFileFormat>();
-        if (myFileFormat_ == nullptr) {
-            CAMERA_LOGE(
-                "error: InitMatch: myFileFormat_ make_shared is NULL\n");
+    const bool openDevice = fd < 0;
+    auto fileFormat = std::make_shared<HosFileFormat>(adapter);
+    if (openDevice) {
+        fd = fileFormat->V4L2OpenDevice(devName);
+        if (fd < 0) {
             return RC_ERROR;
         }
     }
-
-    auto itr = HosV4L2Dev::deviceMatch.find(cameraID);
-    if (itr == HosV4L2Dev::deviceMatch.end()) {
-        CAMERA_LOGE("error:find V4L2 devname fail\n");
+    const auto type = static_cast<v4l2_buf_type>(fileFormat->V4L2SearchBufType(fd));
+    if (type == V4L2_BUF_TYPE_PRIVATE || (streamNumber_ > 0 && type != bufferType_)) {
+        if (openDevice) {
+            fileFormat->V4L2CloseDevice(fd);
+        }
         return RC_ERROR;
     }
-    devName = itr->second;
-
-    fd = myFileFormat_->V4L2OpenDevice(devName);
-    if (fd < 0) {
-        CAMERA_LOGE(
-            "error:myFileFormat_->V4L2OpenDevice fail fd == %{public}d\n", fd);
+    if (openDevice && !KeepCameraFd(cameraID, devName, fd, *fileFormat)) {
         return RC_ERROR;
     }
-
-    bufferType_ =
-        static_cast<enum v4l2_buf_type>(myFileFormat_->V4L2SearchBufType(fd));
-    if (bufferType_ == V4L2_BUF_TYPE_PRIVATE) {
-        CAMERA_LOGE(
-            "error:myFileFormat_->V4L2SearchBufType bufferType_ == 0\n");
-        return RC_ERROR;
-    }
-
-    std::lock_guard<std::mutex> l(HosV4L2Dev::deviceFdLock_);
-    HosV4L2Dev::fdMatch.insert(std::make_pair(cameraID, fd));
-
+    ConfigureAdapter(adapter, type);
+    myFileFormat_ = fileFormat;
     return RC_OK;
 }
 
@@ -131,28 +220,27 @@ RetCode HosV4L2Dev::stop(const std::string& cameraID)
         return RC_ERROR;
     }
 
-    auto itr = HosV4L2Dev::fdMatch.find(cameraID);
-    if (itr == HosV4L2Dev::fdMatch.end()) {
-        CAMERA_LOGE("HosV4L2Dev::stop GetCurrentFd error\n");
-        return RC_ERROR;
+    {
+        std::lock_guard<std::mutex> lock(deviceFdLock_);
+        const auto device = fdMatch.find(cameraID);
+        if (device == fdMatch.end() || device->second < 0) {
+            CAMERA_LOGE("HosV4L2Dev::stop GetCurrentFd error");
+            return RC_ERROR;
+        }
+        fd = device->second;
+        fdMatch.erase(device);
     }
-
-    fd = itr->second;
-    if (fd < 0) {
-        CAMERA_LOGE("HosV4L2Dev::stop fd error = %{public}d\n", fd);
-        return RC_ERROR;
-    }
-
     myFileFormat_->V4L2CloseDevice(fd);
-
-    std::lock_guard<std::mutex> l(HosV4L2Dev::deviceFdLock_);
-    HosV4L2Dev::fdMatch.erase(itr);
     currStartQueueBuffNum = 0;
     return RC_OK;
 }
 
 RetCode HosV4L2Dev::Init(std::vector<std::string>& cameraIDs)
 {
+    if (v4l2Handle_ == nullptr) {
+        CAMERA_LOGE("Missing vendor V4L2 adapter");
+        return RC_ERROR;
+    }
     auto myFileFormat = std::make_shared<HosFileFormat>();
     if (myFileFormat == nullptr) {
         CAMERA_LOGE("error: InitMatch: myFileFormat_ make_shared is NULL\n");
@@ -185,7 +273,7 @@ RetCode HosV4L2Dev::ReqBuffers(const std::string& cameraID,
     }
 
     if (myBuffers_ == nullptr) {
-        myBuffers_ = std::make_shared<HosV4L2Buffers>(memoryType_, bufferType_);
+        myBuffers_ = std::make_shared<HosV4L2Buffers>(memoryType_, bufferType_, adapter_);
         if (myBuffers_ == nullptr) {
             CAMERA_LOGE("error: ReqBuffers: myBuffers_ make_shared is NULL\n");
             return RC_ERROR;
@@ -286,7 +374,9 @@ RetCode HosV4L2Dev::QueueBuffer(const std::string& cameraID,
         CAMERA_LOGE("QueueBuffer: V4L2QueueBuffer error\n");
         return RC_ERROR;
     }
-    currStartQueueBuffNum++;
+    if (!useNativeUvc_) {
+        currStartQueueBuffNum++;
+    }
     CAMERA_LOGD("QueueBuffer: currStartQueueBuffNum=%{public}d\n",
                 currStartQueueBuffNum.load());
     return RC_OK;
@@ -317,12 +407,39 @@ RetCode HosV4L2Dev::ReleaseBuffers(const std::string& cameraID)
     return RC_OK;
 }
 
+void HosV4L2Dev::PollUvcBuffers()
+{
+    constexpr int pollTimeoutMs = 100;
+    constexpr auto retryDelay = std::chrono::milliseconds(1);
+    pollfd captureFd {fds_[0].fd, POLLIN, 0};
+    while (streamNumber_ > 0) {
+        const int ready = adapter_->poll(&captureFd, 1, pollTimeoutMs);
+        if (ready < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ready < 0 || (captureFd.revents & (POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+        if (ready == 0 || streamNumber_ == 0) {
+            continue;
+        }
+        // A capture queue with no available buffers may repeatedly signal POLLERR.
+        if ((captureFd.revents & POLLIN) == 0 || myBuffers_->V4L2DequeueBuffer(captureFd.fd) != RC_OK) {
+            std::this_thread::sleep_for(retryDelay);
+        }
+    }
+}
+
 void HosV4L2Dev::loopBuffers()
 {
-    int nfds = 0;
     int rc = 0;
     CAMERA_LOGD("!!! loopBuffers enter\n");
     prctl(PR_SET_NAME, "v4l2_loopbuffer");
+
+    if (useNativeUvc_) {
+        PollUvcBuffers();
+        return;
+    }
 
     CAMERA_LOGD("loopBuffers: poll streamNumber_  = %{public}d\n", streamNumber_.load());
     while (streamNumber_ > 0) {
@@ -399,8 +516,12 @@ RetCode HosV4L2Dev::StartStream(const std::string& cameraID)
         return RC_ERROR;
     }
 
+    if (useNativeUvc_ && myBuffers_ == nullptr) {
+        CAMERA_LOGE("Missing UVC capture buffers");
+        return RC_ERROR;
+    }
     if (myStreams_ == nullptr) {
-        myStreams_ = std::make_shared<HosV4L2Streams>(bufferType_);
+        myStreams_ = std::make_shared<HosV4L2Streams>(bufferType_, adapter_);
         if (myStreams_ == nullptr) {
             CAMERA_LOGE("error: StartStream: myStreams_ make_shared is NULL\n");
             return RC_ERROR;
@@ -516,8 +637,9 @@ RetCode HosV4L2Dev::UpdateSetting(const std::string& cameraID, AdapterCmd comman
     int32_t fd;
     int rc = 0;
 
-    if (myControl_ == nullptr)
-        myControl_ = std::make_shared<HosV4L2Control>();
+    if (myControl_ == nullptr) {
+        myControl_ = std::make_shared<HosV4L2Control>(adapter_);
+    }
 
     if ((myControl_ == nullptr) || (args == nullptr))
         return RC_ERROR;
@@ -559,8 +681,10 @@ RetCode HosV4L2Dev::UpdateSetting(const std::string& cameraID, AdapterCmd comman
             r.top = ((int32_t)(args[1]));
             r.width = RECTREGION;
             r.height = RECTREGION;
-            if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_S_INPUT, &r) < 0)
+            if (adapter_->ioctl(fd, VIDIOC_S_INPUT, &r) < 0) {
                 return RC_ERROR;
+            }
+            break;
         default:
             break;
     }
@@ -581,7 +705,7 @@ RetCode HosV4L2Dev::QuerySetting(const std::string& cameraID,
     }
 
     if (myControl_ == nullptr) {
-        myControl_ = std::make_shared<HosV4L2Control>();
+        myControl_ = std::make_shared<HosV4L2Control>(adapter_);
         if (myControl_ == nullptr) {
             CAMERA_LOGE(
                 "HosV4L2Dev::QuerySetting: myControl_ make_shared is NULL\n");
@@ -611,7 +735,7 @@ RetCode HosV4L2Dev::GetNumberCtrls(const std::string& cameraID,
     int32_t fd = 0;
 
     if (myControl_ == nullptr) {
-        myControl_ = std::make_shared<HosV4L2Control>();
+        myControl_ = std::make_shared<HosV4L2Control>(adapter_);
         if (myControl_ == nullptr) {
             CAMERA_LOGE(
                 "HosV4L2Dev::GetNumberCtrls: myControl_ make_shared is NULL\n");
@@ -634,7 +758,7 @@ RetCode HosV4L2Dev::SetNumberCtrls(const std::string& cameraID,
     int32_t fd = 0;
 
     if (myControl_ == nullptr) {
-        myControl_ = std::make_shared<HosV4L2Control>();
+        myControl_ = std::make_shared<HosV4L2Control>(adapter_);
         if (myControl_ == nullptr) {
             CAMERA_LOGE(
                 "HosV4L2Dev::SetNumberCtrls: myControl_ make_shared is NULL\n");
@@ -658,7 +782,7 @@ RetCode HosV4L2Dev::GetControls(const std::string& cameraID,
     int rc = 0;
 
     if (myControl_ == nullptr) {
-        myControl_ = std::make_shared<HosV4L2Control>();
+        myControl_ = std::make_shared<HosV4L2Control>(adapter_);
         if (myControl_ == nullptr) {
             CAMERA_LOGE(
                 "HosV4L2Dev::GetControls: myControl_ make_shared is NULL\n");
@@ -713,7 +837,7 @@ RetCode HosV4L2Dev::ConfigFps(const int fd, DeviceFormat& format,
     RetCode rc = RC_OK;
 
     if (myStreams_ == nullptr) {
-        myStreams_ = std::make_shared<HosV4L2Streams>(bufferType_);
+        myStreams_ = std::make_shared<HosV4L2Streams>(bufferType_, adapter_);
         if (myStreams_ == nullptr) {
             CAMERA_LOGE(
                 "error: ConfigSys: myStreams_ make_shared is nullptr\n");

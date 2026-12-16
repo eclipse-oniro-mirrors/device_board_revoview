@@ -18,7 +18,14 @@
 #include "v4l2_dev.h"
 
 namespace OHOS::Camera {
-HosV4L2Control::HosV4L2Control() {}
+HosV4L2Control::HosV4L2Control() : HosV4L2Control(HosV4L2Dev::v4l2Handle_)
+{
+}
+
+HosV4L2Control::HosV4L2Control(V4l2AdapterInterface* adapter) : adapter_(adapter)
+{
+}
+
 HosV4L2Control::~HosV4L2Control() {}
 
 void HosV4L2Control::V4L2VidiocSCtrl (int fd, int ret, struct v4l2_ext_control* cList, int count)
@@ -139,14 +146,13 @@ RetCode HosV4L2Control::V4L2GetCtrls(int fd, std::vector<DeviceControl>& control
 
 RetCode HosV4L2Control::V4L2GetCtrl(int fd, unsigned int id, int& value)
 {
-    int rc = 0;
     struct v4l2_control ctrl;
 
     ctrl.id = id;
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_G_CTRL, &ctrl);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_G_CTRL, &ctrl);
     if (rc < 0) {
-        CAMERA_LOGE("HosV4L2Control::V4L2GetCtrl error rc = %{public}d", rc);
+        CAMERA_LOGE("HosV4L2Control::V4L2GetCtrl error rc = %{public}ld", rc);
         return RC_ERROR;
     }
 
@@ -158,16 +164,15 @@ RetCode HosV4L2Control::V4L2GetCtrl(int fd, unsigned int id, int& value)
 RetCode HosV4L2Control::V4L2SetCtrl(int fd, unsigned int id, int value)
 {
     struct v4l2_control ctrl;
-    int rc = 0;
 
     CAMERA_LOGD("HosV4L2Control::V4L2SetCtrl value = %{public}d\n", value);
 
     ctrl.id = id;
     ctrl.value = value;
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_S_CTRL, &ctrl);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_S_CTRL, &ctrl);
     if (rc < 0) {
-        CAMERA_LOGE("HosV4L2Control::V4L2SetCtrl error rc = %{public}d", rc);
+        CAMERA_LOGE("HosV4L2Control::V4L2SetCtrl error rc = %{public}ld", rc);
         return RC_ERROR;
     }
 
@@ -176,17 +181,13 @@ RetCode HosV4L2Control::V4L2SetCtrl(int fd, unsigned int id, int value)
 
 int HosV4L2Control::ExtControl(int fd, struct v4l2_queryctrl* ctrl)
 {
-    int ret = 0;
-
     if (ctrl == nullptr) {
         CAMERA_LOGE("HosV4L2Control::ExtControl ctrl == nullptr");
         return -1;
     }
 
     ctrl->id |= V4L2_CTRL_FLAG_NEXT_CTRL;
-    ret = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCTRL, ctrl);
-
-    return ret;
+    return adapter_->ioctl(fd, VIDIOC_QUERYCTRL, ctrl) < 0 ? -1 : 0;
 }
 
 void HosV4L2Control::V4L2SetValue(int fd, std::vector<DeviceControl>& control,
@@ -228,7 +229,6 @@ void HosV4L2Control::V4L2EnumExtControls(int fd, std::vector<DeviceControl>& con
 {
     struct v4l2_queryctrl qCtrl = {};
     DeviceControl ctrl = {};
-    int rc = 0;
 
     qCtrl.id |= V4L2_CTRL_FLAG_NEXT_CTRL;
     while (!ExtControl(fd, &qCtrl)) {
@@ -249,8 +249,7 @@ void HosV4L2Control::V4L2EnumExtControls(int fd, std::vector<DeviceControl>& con
 
         for (menu.index = qCtrl.minimum; menu.index <= qCtrl.maximum; menu.index++) {
             menu.id = qCtrl.id;
-            rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYMENU, &menu);
-            if (rc < 0) {
+            if (adapter_->ioctl(fd, VIDIOC_QUERYMENU, &menu) < 0) {
                 continue;
             }
             CAMERA_LOGD("\t %{public}d : %{public}s\n", menu.index, menu.name);
@@ -270,14 +269,13 @@ int HosV4L2Control::V4L2GetControl(int fd, std::vector<DeviceControl>& control,
 {
     struct v4l2_queryctrl queryCtrl = {};
     DeviceControl ctrl = {};
-    int rc = 0;
 
     queryCtrl.id = id;
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCTRL, &queryCtrl);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_QUERYCTRL, &queryCtrl);
     if (rc < 0) {
         CAMERA_LOGE(
-            "V4L2GetControl HosV4L2Dev::v4l2Handle_->ioctl error rc "
-            "%{public}d\n",
+            "V4L2GetControl VIDIOC_QUERYCTRL error rc "
+            "%{public}ld\n",
             rc);
         return RC_ERROR;
     }
@@ -296,8 +294,7 @@ int HosV4L2Control::V4L2GetControl(int fd, std::vector<DeviceControl>& control,
         for (menu.index = queryCtrl.minimum; menu.index <= queryCtrl.maximum;
              menu.index++) {
             menu.id = queryCtrl.id;
-            rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYMENU, &menu);
-            if (rc < 0) {
+            if (adapter_->ioctl(fd, VIDIOC_QUERYMENU, &menu) < 0) {
                 continue;
             }
             CAMERA_LOGD("\t %{public}d : %{public}s\n", menu.index, menu.name);
