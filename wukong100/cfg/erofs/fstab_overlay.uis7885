@@ -1,0 +1,20 @@
+/*
+ * Copyright (c) 2025 Huawei Device Co., Ltd.
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+# fstab file.
+#<src>                                                   <mnt_point>       <type>     <mnt_flags and options>     <fs_mgr_flags>
+overlay                                                    /system        overlay    lowerdir=/system,upperdir=/data/overlay/system/upperdir,workdir=/data/overlay/system/workdir defaults
+overlay                                                    /vendor        overlay    lowerdir=/vendor,upperdir=/data/overlay/vendor/upperdir,workdir=/data/overlay/vendor/workdir defaults
+overlay                                                 /sys_prod      overlay  lowerdir=/sys_prod,upperdir=/data/overlay/sys_prod/upperdir,workdir=/data/overlay/sys_prod/workdir defaults
+overlay                                                 /chip_prod      overlay  lowerdir=/chip_prod,upperdir=/data/overlay/chip_prod/upperdir,workdir=/data/overlay/chip_prod/workdir defaults
