@@ -55,6 +55,7 @@
                 <policyitem type="copyright" name="Beijing Zhongke Honglve Technology Co., Ltd." path=".*" rule="may" group="defaultGroup" filefilter="copyrightPolicyFilter" desc="Developed by Zhongke Honglve"/>
                 <policyitem type="copyright" name="Shanghai Revoview Technologies Inc." path=".*" rule="may" group="defaultGroup" filefilter="copyrightPolicyFilter" desc="Developed By Revoview"/>
                 <policyitem type="copyright" name="HiHope Open Source Organization." path=".*" rule="may" group="defaultGroup" filefilter="copyrightPolicyFilter" desc="Developed by HiHope Company"/>
+                <policyitem type="copyright" name="SwanLink (Jiangsu) Technology Development Co., LTD." path=".*" rule="may" group="defaultGroup" filefilter="copyrightPolicyFilter" desc="Developed By SwanLink"/>
             </policy>
         </policylist>
         <filefilterlist>
