@@ -14,6 +14,15 @@
 # limitations under the License.
 
 set -e
+
+# ALSA treats negative indexes as slot masks. Reserve card 0 (primary) and
+# card 1 (HDMI) for the board by excluding both from all 32 USB audio slots.
+usb_audio_index=-4
+for ((slot = 1; slot < 32; ++slot)); do
+    usb_audio_index+=",-4"
+done
+boot_cmdline="console=ttyS1,115200n8 buildvariant=engdebug snd_usb_audio.index=${usb_audio_index}"
+
 set -x
 #$1 - kernel build script work dir
 #$2 - kernel build script stage dir
@@ -45,12 +54,12 @@ rm -f ${boot_name}
 
 ./mkboot/bin/mkbootimg --kernel ./mkboot/dist/Image \
 --ramdisk ${ramdisk_path} --base 0x00000000 --pagesize 4096 \
---cmdline "console=ttyS1,115200n8 buildvariant=engdebug" \
+--cmdline "${boot_cmdline}" \
 --os_version 13 --os_patch_level 2023-03-05 --kernel_offset 0x00008000 \
 --ramdisk_offset 0x05400000 --header_version 4 -o ./${boot_name}
 
 ./mkboot/bin/mkbootimg --dtb ./mkboot/dist/dtb.img --base 0x00000000 --pagesize 4096 \
---vendor_cmdline "console=ttyS1,115200n8 buildvariant=engdebug" \
+--vendor_cmdline "${boot_cmdline}" \
 --kernel_offset 0x00008000 --ramdisk_offset 0x05400000 --header_version 4 \
 --pagesize=4096 --vendor_ramdisk ${ramdisk_path} --vendor_boot ./${vendor_boot_name}
 

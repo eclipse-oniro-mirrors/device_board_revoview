@@ -56,6 +56,11 @@ ohos_shared_library("camera_pipeline_core") {
     "$board_camera_path/pipeline_core/src/node/codec_node.cpp",
     "$board_camera_path/pipeline_core/src/node/exif_node.cpp",
     "$board_camera_path/pipeline_core/src/node/face_node.cpp",
+    "$board_camera_path/pipeline_core/src/node/uvc_avc_batch.cpp",
+    "$board_camera_path/pipeline_core/src/node/uvc_avc_decoder.cpp",
+    "$board_camera_path/pipeline_core/src/node/uvc_decode_node.cpp",
+    "$board_camera_path/pipeline_core/src/node/uvc_hevc_decoder.cpp",
+
     #"$board_camera_path/pipeline_core/src/node/ion/ion.c",
     #"$board_camera_path/pipeline_core/src/node/MemDmabuf2.cpp",
     #"$board_camera_path/pipeline_core/src/node/MemObject2.cpp",
@@ -64,6 +69,10 @@ ohos_shared_library("camera_pipeline_core") {
     #"$board_camera_path/pipeline_core/src/node/md5.c",
     "$camera_path/pipeline_core/src/pipeline_core.cpp",
   ]
+
+  # Direct codec API headers are supplied by the board's SoC.
+  soc_video_path =
+      "//device/soc/${soc_company}/${soc_name}/hardware/omx_il/components/video"
   include_dirs = [
     "../device_manager/include",
     "//commonlibrary/c_utils/base/include",
@@ -76,6 +85,9 @@ ohos_shared_library("camera_pipeline_core") {
     "$camera_path/../v4l2/include",
     "$camera_path/device_manager/include",
     "//drivers/interface/camera/metadata/include",
+    "$soc_video_path/avc/dec/hw",
+    "$soc_video_path/avc/enc/hw",
+    "$soc_video_path/hevc/dec",
     "$camera_path/../interfaces/v1_0",
     "//third_party/libexif",
     #"//third_party/libjpeg",

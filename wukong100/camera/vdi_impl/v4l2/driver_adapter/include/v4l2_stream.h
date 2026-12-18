@@ -23,10 +23,14 @@
 #include <camera.h>
 #endif
 
+class V4l2AdapterInterface;
+
 namespace OHOS::Camera {
 class HosV4L2Streams {
 public:
     HosV4L2Streams(enum v4l2_buf_type bufferType);
+    // The caller keeps the adapter alive for the lifetime of this object.
+    HosV4L2Streams(enum v4l2_buf_type bufferType, V4l2AdapterInterface* adapter);
     ~HosV4L2Streams();
 
     RetCode V4L2StreamOn(int fd);
@@ -35,6 +39,7 @@ public:
     RetCode V4L2StreamFPSSet(int fd, DeviceFormat& format);
 
 private:
+    V4l2AdapterInterface* adapter_;
     enum v4l2_buf_type bufferType_ = V4L2_BUF_TYPE_PRIVATE;
 };
 } // namespace OHOS::Camera

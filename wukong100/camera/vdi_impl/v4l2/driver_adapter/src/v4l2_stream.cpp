@@ -20,7 +20,12 @@
 
 namespace OHOS::Camera {
 HosV4L2Streams::HosV4L2Streams(enum v4l2_buf_type bufferType)
-    : bufferType_(bufferType)
+    : HosV4L2Streams(bufferType, HosV4L2Dev::v4l2Handle_)
+{
+}
+
+HosV4L2Streams::HosV4L2Streams(enum v4l2_buf_type bufferType, V4l2AdapterInterface* adapter)
+    : adapter_(adapter), bufferType_(bufferType)
 {
 }
 
@@ -29,12 +34,11 @@ HosV4L2Streams::~HosV4L2Streams() {}
 RetCode HosV4L2Streams::V4L2StreamOn(int fd)
 {
     enum v4l2_buf_type buf_type = bufferType_;
-    int rc = 0;
     CAMERA_LOGD("HosV4L2Streams::V4L2StreamOn\n");
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_STREAMON, &buf_type);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_STREAMON, &buf_type);
     if (rc < 0) {
-        CAMERA_LOGE("error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_STREAMON failed: %{public}s\n", strerror(errno));
+        CAMERA_LOGE("VIDIOC_STREAMON failed: %{public}s\n", strerror(errno));
         return RC_ERROR;
     }
 
@@ -46,12 +50,11 @@ RetCode HosV4L2Streams::V4L2StreamOn(int fd)
 RetCode HosV4L2Streams::V4L2StreamOff(int fd)
 {
     enum v4l2_buf_type buf_type = bufferType_;
-    int rc = 0;
     CAMERA_LOGD("HosV4L2Streams::V4L2StreamOff\n");
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_STREAMOFF, &buf_type);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_STREAMOFF, &buf_type);
     if (rc < 0) {
-        CAMERA_LOGE("error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_STREAMOFF failed: %{public}s\n", strerror(errno));
+        CAMERA_LOGE("VIDIOC_STREAMOFF failed: %{public}s\n", strerror(errno));
         return RC_ERROR;
     }
 
@@ -61,13 +64,12 @@ RetCode HosV4L2Streams::V4L2StreamOff(int fd)
 RetCode HosV4L2Streams::V4L2StreamFPSGet(int fd, DeviceFormat& format)
 {
     struct v4l2_streamparm Stream_Parm = {};
-    int rc = 0;
 
     Stream_Parm.type = bufferType_;
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_G_PARM, &Stream_Parm);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_G_PARM, &Stream_Parm);
     if (rc < 0) {
-        CAMERA_LOGE("error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_G_PARM failed: %{public}s\n", strerror(errno));
+        CAMERA_LOGE("VIDIOC_G_PARM failed: %{public}s\n", strerror(errno));
         return RC_ERROR;
     }
 
@@ -80,16 +82,15 @@ RetCode HosV4L2Streams::V4L2StreamFPSGet(int fd, DeviceFormat& format)
 RetCode HosV4L2Streams::V4L2StreamFPSSet(int fd, DeviceFormat& format)
 {
     struct v4l2_streamparm Stream_Parm = {};
-    int rc = 0;
 
     Stream_Parm.type = bufferType_;
 
     Stream_Parm.parm.capture.timeperframe.denominator = format.fmtdesc.fps.denominator;
     Stream_Parm.parm.capture.timeperframe.numerator = format.fmtdesc.fps.numerator;
 
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_S_PARM, &Stream_Parm);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_S_PARM, &Stream_Parm);
     if (rc < 0) {
-        CAMERA_LOGE("error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_S_PARM failed: %{public}s\n", strerror(errno));
+        CAMERA_LOGE("VIDIOC_S_PARM failed: %{public}s\n", strerror(errno));
         return RC_ERROR;
     }
 
