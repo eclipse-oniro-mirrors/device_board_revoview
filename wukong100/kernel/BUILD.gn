@@ -73,7 +73,6 @@ action("kernel") {
 
 action("make_boot_image") {
   script = "make-build.sh"
-  inputs = [ "make_boot.sh" ]
   sources = [ kernel_source_dir ]
   inputs = [
     "make_boot.sh",
@@ -107,7 +106,6 @@ action("make_boot_image") {
 
 action("make_boot_updater_image") {
   script = "make-build.sh"
-  inputs = [ "make_boot.sh" ]
   sources = [ kernel_source_dir ]
   inputs = [
     "make_boot.sh",
