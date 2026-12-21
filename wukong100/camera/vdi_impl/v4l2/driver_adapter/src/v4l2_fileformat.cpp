@@ -19,7 +19,14 @@
 #include "v4l2_dev.h"
 
 namespace OHOS::Camera {
-HosFileFormat::HosFileFormat() {}
+HosFileFormat::HosFileFormat() : HosFileFormat(HosV4L2Dev::v4l2Handle_)
+{
+}
+
+HosFileFormat::HosFileFormat(V4l2AdapterInterface* adapter) : adapter_(adapter)
+{
+}
+
 HosFileFormat::~HosFileFormat() {}
 
 void HosFileFormat::V4L2GetCurrentFormat(int fd, std::vector<DeviceFormat>& fmtDesc,
@@ -62,16 +69,18 @@ RetCode HosFileFormat::V4L2SearchFormat(int fd, std::vector<DeviceFormat>& fmtDe
     for (i = 0; i < fmtMax; ++i) {
         enumFmtDesc.index = i;
         enumFmtDesc.type = bufType_;
-        if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_ENUM_FMT, &enumFmtDesc) < 0)
+        if (adapter_->ioctl(fd, VIDIOC_ENUM_FMT, &enumFmtDesc) < 0) {
             break;
+        }
 
         CAMERA_LOGD("[%{public}d]Supported format with description = %{public}s\n\n", i, enumFmtDesc.description);
 
         for (j = 0; j < fmtMax; ++j) {
             frmSize.index = j;
             frmSize.pixel_format = enumFmtDesc.pixelformat;
-            if (HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &frmSize) < 0)
+            if (adapter_->ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &frmSize) < 0) {
                 break;
+            }
 
             if (frmSize.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
                 CAMERA_LOGD("V4L2_FRMSIZE_TYPE_DISCRETE width %{public}d x height %{public}d\n\n",
@@ -121,7 +130,7 @@ RetCode HosFileFormat::V4L2GetCapability(int fd, const std::string& devName,
 {
     struct v4l2_capability cap = {};
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCAP, &cap);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_QUERYCAP, &cap);
     if (rc < 0) {
         return RC_ERROR;
     }
@@ -157,6 +166,29 @@ RetCode HosFileFormat::V4L2GetCapability(int fd, const std::string& devName,
     return RC_OK;
 }
 
+static RetCode UpdateCaptureFormat(const v4l2_format& v4l2Format, DeviceFormat& format, bool nativeUvc)
+{
+    if (v4l2Format.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+        const auto& pixel = v4l2Format.fmt.pix_mp;
+        // QUERYBUF and QBUF provide one plane, including for the multi-planar API.
+        if (nativeUvc && pixel.num_planes != 1) {
+            CAMERA_LOGE("Unsupported UVC plane count %{public}u", pixel.num_planes);
+            return RC_ERROR;
+        }
+        format.fmtdesc.pixelformat = pixel.pixelformat;
+        format.fmtdesc.width = pixel.width;
+        format.fmtdesc.height = pixel.height;
+        format.fmtdesc.sizeimage = pixel.plane_fmt[0].sizeimage;
+    } else if (v4l2Format.type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+        const auto& pixel = v4l2Format.fmt.pix;
+        format.fmtdesc.pixelformat = pixel.pixelformat;
+        format.fmtdesc.width = pixel.width;
+        format.fmtdesc.height = pixel.height;
+        format.fmtdesc.sizeimage = pixel.sizeimage;
+    }
+    return RC_OK;
+}
+
 RetCode HosFileFormat::V4L2GetFmt(int fd, DeviceFormat& format)
 {
     struct v4l2_format fmt = {};
@@ -170,28 +202,16 @@ RetCode HosFileFormat::V4L2GetFmt(int fd, DeviceFormat& format)
     }
 
     fmt.type = bufType_;
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_G_FMT, &fmt);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_G_FMT, &fmt);
     if (rc < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_G_FMT failed: "
+            "error: VIDIOC_G_FMT failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
     }
 
-    if (bufType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-        format.fmtdesc.width = fmt.fmt.pix_mp.width;
-        format.fmtdesc.height = fmt.fmt.pix_mp.height;
-        format.fmtdesc.pixelformat = fmt.fmt.pix_mp.pixelformat;
-        format.fmtdesc.sizeimage = fmt.fmt.pix.sizeimage;
-    } else if (bufType_ == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-        format.fmtdesc.width = fmt.fmt.pix.width;
-        format.fmtdesc.height = fmt.fmt.pix.height;
-        format.fmtdesc.pixelformat = fmt.fmt.pix.pixelformat;
-        format.fmtdesc.sizeimage = fmt.fmt.pix.sizeimage;
-    }
-
-    return RC_OK;
+    return UpdateCaptureFormat(fmt, format, adapter_ == &HosV4L2Dev::GetUvcAdapter());
 }
 
 RetCode HosFileFormat::V4L2SetFmt(int fd, DeviceFormat& format)
@@ -214,7 +234,7 @@ RetCode HosFileFormat::V4L2SetFmt(int fd, DeviceFormat& format)
         fmt.fmt.pix_mp.field = V4L2_FIELD_INTERLACED;
         fmt.fmt.pix_mp.num_planes = 1;
         CAMERA_LOGD(
-            "HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_S_FMT fmt=%{public}d "
+            "VIDIOC_S_FMT fmt=%{public}d "
             "V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE\n",
             int(fmt.fmt.pix_mp.pixelformat));
     } else if (fmt.type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
@@ -222,20 +242,20 @@ RetCode HosFileFormat::V4L2SetFmt(int fd, DeviceFormat& format)
         fmt.fmt.pix.width = format.fmtdesc.width;
         fmt.fmt.pix.height = format.fmtdesc.height;
         CAMERA_LOGD(
-            "HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_S_FMT fmt=%{public}d "
+            "VIDIOC_S_FMT fmt=%{public}d "
             "fmt.type=%{public}d\n",
             int(fmt.fmt.pix.pixelformat), fmt.type);
     }
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_S_FMT, &fmt);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_S_FMT, &fmt);
     if (rc < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_S_FMT failed: "
+            "error: VIDIOC_S_FMT failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
     }
 
-    return RC_OK;
+    return UpdateCaptureFormat(fmt, format, adapter_ == &HosV4L2Dev::GetUvcAdapter());
 }
 
 RetCode HosFileFormat::V4L2GetCrop(int fd, DeviceFormat& format)
@@ -251,10 +271,10 @@ RetCode HosFileFormat::V4L2GetCrop(int fd, DeviceFormat& format)
     }
     crop.type = bufType_;
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_G_CROP, &crop);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_G_CROP, &crop);
     if (rc < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_G_CROP failed: "
+            "error: VIDIOC_G_CROP failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
@@ -286,10 +306,10 @@ RetCode HosFileFormat::V4L2SetCrop(int fd, DeviceFormat& format)
     crop.c.width = format.crop.width;
     crop.c.height = format.crop.height;
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_S_CROP, &crop);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_S_CROP, &crop);
     if (rc < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_S_CROP failed: "
+            "error: VIDIOC_S_CROP failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
@@ -311,10 +331,10 @@ RetCode HosFileFormat::V4L2GetCropCap(int fd, DeviceFormat& format)
     }
     cropcap.type = bufType_;
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_CROPCAP, &cropcap);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_CROPCAP, &cropcap);
     if (rc < 0) {
         CAMERA_LOGE(
-            "error: HosV4L2Dev::v4l2Handle_->ioctl VIDIOC_CROPCAP failed: "
+            "error: VIDIOC_CROPCAP failed: "
             "%{public}s\n",
             strerror(errno));
         return RC_ERROR;
@@ -338,33 +358,25 @@ RetCode HosFileFormat::V4L2GetCropCap(int fd, DeviceFormat& format)
 
 int HosFileFormat::V4L2OpenDevice(const std::string& deviceName)
 {
-    size_t len = deviceName.length();
-    if (len == 0) {
-        CAMERA_LOGD("V4L2OpenDevice deviceName length is 0\n");
+    if (deviceName.empty() || deviceName.size() >= PATH_MAX || adapter_ == nullptr) {
+        return -1;
     }
-
-    int rc = 0;
-    char devName[PATH_MAX] = {0};
-    CAMERA_LOGD("V4L2OpenDevice deviceName = %{public}s\n", deviceName.c_str());
-    if ((sprintf_s(devName, sizeof(devName), "%s", deviceName.c_str())) < 0) {
-        CAMERA_LOGE("%{public}s: sprintf devName failed 1", __func__);
+    const int fd = adapter_->open(deviceName.c_str(), UNISOCV4L2OPENFLAG);
+    if (fd < 0) {
+        CAMERA_LOGE("V4L2OpenDevice open failed");
     }
-    CAMERA_LOGD("V4L2OpenDevice %{public}s\n", devName);
-    rc = HosV4L2Dev::v4l2Handle_->open(devName, UNISOCV4L2OPENFLAG);
-    if (rc <= 0) {
-        CAMERA_LOGE("V4L2OpenDevice open error\n");
-    }
-    return rc;
+    return fd;
 }
 
 void HosFileFormat::V4L2CloseDevice(int fd)
 {
-    HosV4L2Dev::v4l2Handle_->close(fd);
+    if (adapter_->close(fd) < 0) {
+        CAMERA_LOGE("V4L2CloseDevice close failed");
+    }
 }
 
 void HosFileFormat::V4L2MatchDevice(std::vector<std::string>& cameraIDs)
 {
-    struct stat st = {};
     char devName[16] = {0};
     std::string name = DEVICENAMEX;
     int fd = 0;
@@ -372,12 +384,12 @@ void HosFileFormat::V4L2MatchDevice(std::vector<std::string>& cameraIDs)
     size_t sensorNum = cameraIDs.size();
 
     for (size_t i = 0; i < sensorNum; ++i) {
-        if ((sprintf_s(devName, sizeof(devName), "%s%d", name.c_str(), i)) <
-            0) {
+        if (sprintf_s(devName, sizeof(devName), "%s%zu", name.c_str(), i) < 0) {
             CAMERA_LOGE("%{public}s: sprintf devName failed", __func__);
+            continue;
         }
 
-        fd = HosV4L2Dev::v4l2Handle_->open(devName, UNISOCV4L2OPENFLAG);
+        fd = adapter_->open(devName, UNISOCV4L2OPENFLAG);
         if (fd < 0) {
             CAMERA_LOGE("%{public}s: open devName %{public}s failed", __func__,
                         devName);
@@ -387,12 +399,12 @@ void HosFileFormat::V4L2MatchDevice(std::vector<std::string>& cameraIDs)
         rc = V4L2GetCapability(fd, devName, cameraIDs.at(i));
         if (rc == RC_ERROR) {
             CAMERA_LOGE("%{public}s: V4L2GetCapability fail", __func__);
-            HosV4L2Dev::v4l2Handle_->close(fd);
+            V4L2CloseDevice(fd);
             continue;
         }
         CAMERA_LOGD("%{public}s: open devName = %{public}s end", __func__,
                     devName);
-        HosV4L2Dev::v4l2Handle_->close(fd);
+        V4L2CloseDevice(fd);
     }
     CAMERA_LOGD("%{public}s: open sensorNum =  %{public}d all end", __func__,
                 (int)sensorNum);
@@ -401,23 +413,27 @@ void HosFileFormat::V4L2MatchDevice(std::vector<std::string>& cameraIDs)
 int HosFileFormat::V4L2SearchBufType(int fd)
 {
     struct v4l2_capability cap = {};
+    bufType_ = V4L2_BUF_TYPE_PRIVATE;
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCAP, &cap);
+    const auto rc = adapter_->ioctl(fd, VIDIOC_QUERYCAP, &cap);
     if (rc < 0) {
         CAMERA_LOGE("V4L2SearchBufType VIDIOC_QUERYCAP error\n");
         return static_cast<int>(V4L2_BUF_TYPE_PRIVATE);
     }
 
-    if (!(cap.capabilities & V4L2_CAP_STREAMING)) {
+    const bool nativeUvc = adapter_ == &HosV4L2Dev::GetUvcAdapter();
+    const uint32_t caps = nativeUvc && (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 ?
+        cap.device_caps : cap.capabilities;
+    if ((caps & V4L2_CAP_STREAMING) == 0) {
         CAMERA_LOGE(
             "V4L2SearchBufType capabilities is not support "
             "V4L2_CAP_STREAMING\n");
         return static_cast<int>(V4L2_BUF_TYPE_PRIVATE);
     }
 
-    if (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE_MPLANE) {
+    if (caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE) {
         bufType_ = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-    } else if (cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) {
+    } else if (caps & V4L2_CAP_VIDEO_CAPTURE) {
         bufType_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     }
 

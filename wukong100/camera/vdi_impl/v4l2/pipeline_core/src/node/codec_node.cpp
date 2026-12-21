@@ -14,21 +14,25 @@
 #include "codec_node.h"
 
 #include <dlfcn.h>
-#include <securec.h>
 
+#include <algorithm>
 #include <ctime>
+#include <utility>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
+#include "uvc_avc_batch.h"
+#include "uvc_frame_layout.h"
 #include "vdi_types.h"
 #define HIGHQUALITYJPEG    100
 #define YUV420UVENDIAN     2
-#define YUV420SIZEUP       3
-#define YUV420SIZEDOWN     2
-#define MAXFRAMERATE       30
 #define MAXKEYINTERVAL     10
-#define BITRATE            3000000
 #define QP                 8
 
 namespace OHOS::Camera {
+constexpr uint32_t DEFAULT_FRAME_RATE = 30;
 constexpr int ROTATION_90 = 90;
 constexpr int ROTATION_180 = 180;
 constexpr int ROTATION_270 = 270;
@@ -36,46 +40,22 @@ constexpr int ROTATION_0 = 0;
 
 void* CodecNode::jpeghandler = DlOpenJpegWrapperLib();
 JpegEncodecFunc* CodecNode::jpegencodecfunc = DlDlsymJpegEncodecFunc();
-AvcH264EncInterface* CodecNode::h264Encoder = nullptr;
-void* CodecNode::h264Handle = nullptr;
 
 AvcH264EncInterface* CodecNode::CreateAvcH264EncInterface()
 {
-    if (h264Handle == nullptr) {
-        void* handler =
-            dlopen("/vendor/lib64/libsprd_h264enc_wrapper.z.so", RTLD_LAZY);
-        if (handler == nullptr) {
-            CAMERA_LOGE(
-                "failed to dlopen  /vendor/lib64/libsprd_h264enc_wrapper.z.so, "
-                "%{public}s",
-                dlerror());
-            return nullptr;
-        }
-        h264Handle = handler;
-    }
-
-    typedef AvcH264EncInterface* CreateInstanceFunc();
-    CreateInstanceFunc* createInstance =
-        (CreateInstanceFunc*)dlsym(h264Handle, "CreateAvcH264Encoder");
-    if (createInstance == nullptr) {
-        const char* dlsymError = dlerror();
-        if (dlsymError) {
-            CAMERA_LOGE(
-                "Cannot load symbol CreateAvcH264Encoder, %{public}s, "
-                "%{public}p",
-                dlsymError, createInstance);
-        }
-        CAMERA_LOGD("load symbol CreateAvcH264Encoder, %{public}p",
-                    createInstance);
+    // Share the library, never the encoder state or the number of input slots.
+    static void* const library = dlopen("/vendor/lib64/libsprd_h264enc_wrapper.z.so", RTLD_LAZY);
+    if (library == nullptr) {
+        CAMERA_LOGE("Failed to load Unisoc H264 encoder");
         return nullptr;
     }
-
-    AvcH264EncInterface* h264EncHandle = createInstance();
-    if (h264EncHandle == nullptr) {
-        CAMERA_LOGE("CreateAvcH264EncAdapterInstance, failed");
+    using CreateInstance = AvcH264EncInterface* (*)();
+    static const auto create = reinterpret_cast<CreateInstance>(dlsym(library, "CreateAvcH264Encoder"));
+    if (create == nullptr) {
+        CAMERA_LOGE("Missing CreateAvcH264Encoder");
+        return nullptr;
     }
-
-    return h264EncHandle;
+    return create();
 }
 
 CodecNode::CodecNode(const std::string& name, const std::string& type,
@@ -85,13 +65,6 @@ CodecNode::CodecNode(const std::string& name, const std::string& type,
     {
         std::lock_guard<std::mutex> guard(stillcaptureMutex_);
         stillcaptureok_ = 0;
-    }
-    if (bufferRotate_ != nullptr) {
-        free(bufferRotate_);
-        bufferRotate_ = nullptr;
-    }
-    if (h264Encoder == nullptr) {
-        h264Encoder = CodecNode::CreateAvcH264EncInterface();
     }
     CAMERA_LOGV("%{public}s enter, type(%{public}s)\n", name_.c_str(),
                 type_.c_str());
@@ -103,27 +76,52 @@ CodecNode::~CodecNode()
         std::lock_guard<std::mutex> guard(stillcaptureMutex_);
         stillcaptureok_ = 0;
     }
-    if (bufferRotate_ != nullptr) {
-        free(bufferRotate_);
-        bufferRotate_ = nullptr;
-    }
 
-    startflag = 0;
+    StopH264();
     CAMERA_LOGI("~CodecNode Node exit.");
+}
+
+static std::shared_ptr<INode> GetInputNode(const INode& node)
+{
+    const auto ports = node.GetInPorts();
+    if (ports.size() != 1 || !ports.front()) {
+        return nullptr;
+    }
+    const auto peer = ports.front()->Peer();
+    return peer != nullptr ? peer->GetNode() : nullptr;
+}
+
+static std::shared_ptr<INode> FindUvcInput(const INode& node)
+{
+    for (auto input = GetInputNode(node); input != nullptr; input = GetInputNode(*input)) {
+        const auto name = input->GetName();
+        const auto type = name.substr(0, name.find('#'));
+        if (type == UVC_DECODE_NODE_NAME) {
+            return input;
+        }
+        if (type != "fork") {
+            break;
+        }
+    }
+    return nullptr;
 }
 
 RetCode CodecNode::Start(const int32_t streamId)
 {
     CAMERA_LOGI("CodecNode::Start streamId = %{public}d\n", streamId);
     uint64_t bufferPoolId = 0;
-    startflag = 0;
+    StopH264();
     {
         std::lock_guard<std::mutex> guard(stillcaptureMutex_);
         stillcaptureok_ = 0;
     }
 
-    outPutPorts_ = GetOutPorts();
-    for (auto& out : outPutPorts_) {
+    auto outputs = GetOutPorts();
+    for (const auto& out : outputs) {
+        if (!out) {
+            CAMERA_LOGE("Missing codec output port");
+            return RC_ERROR;
+        }
         bufferPoolId = out->format_.bufferPoolId_;
     }
 
@@ -138,9 +136,11 @@ RetCode CodecNode::Start(const int32_t streamId)
         CAMERA_LOGE("get bufferpool failed: %{public}zu", bufferPoolId);
         return RC_ERROR;
     }
-    if (bufferRotate_ != nullptr) {
-        free(bufferRotate_);
-        bufferRotate_ = nullptr;
+    const auto source = FindUvcInput(*this);
+    {
+        std::lock_guard<std::mutex> lock(uvcMutex_);
+        uvcInput_ = source;
+        outPutPorts_ = std::move(outputs);
     }
     return RC_OK;
 }
@@ -148,14 +148,10 @@ RetCode CodecNode::Start(const int32_t streamId)
 RetCode CodecNode::Stop(const int32_t streamId)
 {
     CAMERA_LOGI("CodecNode::Stop streamId = %{public}d\n", streamId);
-    startflag = 0;
+    StopH264();
     {
         std::lock_guard<std::mutex> guard(stillcaptureMutex_);
         stillcaptureok_ = 0;
-    }
-    if (bufferRotate_ != nullptr) {
-        free(bufferRotate_);
-        bufferRotate_ = nullptr;
     }
     return RC_OK;
 }
@@ -166,197 +162,59 @@ RetCode CodecNode::Flush(const int32_t streamId)
     return RC_OK;
 }
 
-unsigned char CodecNode::Clip(const int value) const
+static size_t GetYuv420Size(const IBuffer& buffer)
 {
-    const int bytemaxval = 255;
-    return static_cast<unsigned char>(
-        value > bytemaxval ? bytemaxval : value < 0 ? 0 : value);
+    const Uvc::FrameSize size {buffer.GetWidth(), buffer.GetHeight()};
+    return buffer.GetVirAddress() && size.Fits420(buffer.GetSize()) ? size.Bytes420() : 0;
 }
 
-static void Yuv420RotRight90(u_char* dst, u_char* src, int width, int height)
+template <size_t sampleSize>
+static void ReverseSamples(uint8_t* data, size_t bytes)
 {
-    const int interval = 2;
-    int size = width * height;
-    int pos = 0;
-    int n = 0;
-
-    for (int j = 0; j < width; j++) {
-        pos = size;
-        for (int i = 0; i < height; i++) {
-            pos -= width;
-            dst[n] = src[pos + j];
-            n++;
-        }
+    static_assert(sampleSize == 1 || sampleSize == 2);
+    // Reverse Y bytes or whole VU pairs, preserving the chroma order within each pair.
+    size_t left = 0;
+    size_t right = bytes - bytes % sampleSize;
+#if defined(__ARM_NEON)
+    constexpr size_t blockSize = sizeof(uint8x16_t);
+    constexpr int halfBlockSize = blockSize / 2;
+    const auto reverseBlock = [](uint8x16_t block) {
+        const auto reversed = sampleSize == 1 ? vrev64q_u8(block) :
+            vreinterpretq_u8_u16(vrev64q_u16(vreinterpretq_u16_u8(block)));
+        return vextq_u8(reversed, reversed, halfBlockSize);
+    };
+    while (right - left >= 2 * blockSize) {
+        right -= blockSize;
+        const auto first = vld1q_u8(data + left);
+        const auto last = vld1q_u8(data + right);
+        vst1q_u8(data + left, reverseBlock(last));
+        vst1q_u8(data + right, reverseBlock(first));
+        left += blockSize;
     }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-
-    for (int j = 0; j < width; j += interval) {
-        pos = width * hheight;
-        for (int i = 0; i < hheight; i++) {
-            pos -= width;
-            dst[n] = temp[pos + j];
-            dst[n + 1] = temp[pos + j + 1];
-            n += interval;
+#endif
+    while (right - left >= 2 * sampleSize) {
+        right -= sampleSize;
+        for (size_t offset = 0; offset < sampleSize; ++offset) {
+            std::swap(data[left + offset], data[right + offset]);
         }
-    }
-}
-
-static void Yuv420RotLeft90(u_char* dst, u_char* src, int width, int height)
-{
-    const int interval = 2;
-    int size = width * height;
-    int pos = 0;
-    int n = 0;
-
-    for (int j = 0; j < width; j++) {
-        pos = 0;
-        for (int i = 0; i < height; i++) {
-            pos += width;
-            dst[n] = src[pos - j - 1];
-            n++;
-        }
-    }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-
-    for (int j = 0; j < width; j += interval) {
-        pos = 0;
-        for (int i = 0; i < hheight; i++) {
-            pos += width;
-            dst[n] = temp[pos - j - interval];
-            dst[n + 1] = temp[pos - j - 1];
-            n += interval;
-        }
+        left += sampleSize;
     }
 }
 
-static void Yuv420Rot180(u_char* dst, u_char* src, int width, int height)
+static void Rotate420Sp180(uint8_t* data, size_t pixels)
 {
-    const int interval = 2;
-    int size = width * height;
-    int pos = 0;
-    int n = 0;
-
-    pos = size;
-    for (int j = 0; j < height; j++) {
-        for (int i = 0; i < width; i++) {
-            dst[n] = src[pos - i - 1];
-            n++;
-        }
-        pos -= width;
-    }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-    pos = width * hheight;
-    for (int j = 0; j < hheight; j++) {
-        for (int i = 0; i < width; i += interval) {
-            dst[n + 1] = temp[pos - i - 1];
-            dst[n] = temp[pos - i - interval];
-            n += interval;
-        }
-        pos -= width;
-    }
+    ReverseSamples<1>(data, pixels);
+    ReverseSamples<2>(data + pixels, pixels / 2);
 }
 
-static void Yuv420spRot180(u_char* dst, u_char* src, int width, int height)
+static void Mirror420SpHorizontally(uint8_t* data, size_t width, size_t height)
 {
-    const int interval = 2;
-    int size = width * height;
-    int pos = 0;
-    int n = 0;
-
-    pos = size;
-    for (int j = 0; j < height; j++) {
-        for (int i = 0; i < width; i++) {
-            dst[n] = src[pos - i - 1];
-            n++;
-        }
-        pos -= width;
+    for (size_t row = 0; row < height; ++row) {
+        ReverseSamples<1>(data + row * width, width);
     }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-    pos = width * hheight;
-    for (int j = 0; j < hheight; j++) {
-        for (int i = 0; i < width; i += interval) {
-            dst[n + 1] = temp[pos - i - 1];
-            dst[n] = temp[pos - i - interval];
-            n += interval;
-        }
-        pos -= width;
-    }
-}
-
-static void Yuv420RotHMirror(u_char* dst, u_char* src, int width, int height)
-{
-    const int interval = 2;
-    int size = width * height;
-    int pos = 0;
-    int n = 0;
-
-    pos = 0;
-    for (int j = 0; j < height; j++) {
-        for (int i = width; i > 0; i--) {
-            dst[n] = src[pos + i - 1];
-            n++;
-        }
-        pos += width;
-    }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-    pos = 0;
-    for (int j = 0; j < hheight; j++) {
-        for (int i = width; i > 0; i -= interval) {
-            dst[n] = temp[pos + i - interval];
-            dst[n + 1] = temp[pos + i - 1];
-            n += interval;
-        }
-        pos += width;
-    }
-}
-
-static void Yuv420RotVMirror(u_char* dst, u_char* src, int width, int height)
-{
-    const int interval = 2;
-    int size = width * height;
-    int pos = size;
-    int n = 0;
-
-    for (int j = 0; j < height; j++) {
-        pos -= width;
-        for (int i = 0; i < width; i++) {
-            dst[n] = src[pos + i];
-            n++;
-        }
-    }
-
-    int hwidth = width >> 1;
-    int hheight = height >> 1;
-
-    u_char* temp = src + size;
-    pos = width * hheight;
-    for (int j = 0; j < hheight; j++) {
-        pos -= width;
-        for (int i = 0; i < width; i += interval) {
-            dst[n] = temp[pos + i];
-            dst[n + 1] = temp[pos + i + 1];
-            n += interval;
-        }
+    auto* chroma = data + width * height;
+    for (size_t row = 0; row < height / 2; ++row) {
+        ReverseSamples<2>(chroma + row * width, width);
     }
 }
 
@@ -384,7 +242,7 @@ RetCode CodecNode::ConfigJpegOrientation(common_metadata_header_t* data)
 {
     camera_metadata_item_t entry;
     int ret = FindCameraMetadataItem(data, OHOS_JPEG_ORIENTATION, &entry);
-    if (ret != 0 || entry.data.i32 == nullptr) {
+    if (ret != 0 || entry.count == 0 || entry.data.i32 == nullptr) {
         CAMERA_LOGI("tag OHOS_JPEG_ORIENTATION not found");
         return RC_OK;
     }
@@ -429,16 +287,16 @@ RetCode CodecNode::ConfigJpegQuality(common_metadata_header_t* data)
     return RC_OK;
 }
 
-RetCode CodecNode::ConfigJpegMirror(common_metadata_header_t* data)
+RetCode CodecNode::ConfigCaptureMirror(common_metadata_header_t* data)
 {
     camera_metadata_item_t entry;
     int ret = FindCameraMetadataItem(data, OHOS_CONTROL_CAPTURE_MIRROR, &entry);
-    if (ret != 0) {
+    if (ret != 0 || entry.count == 0 || entry.data.u8 == nullptr) {
         CAMERA_LOGI("tag OHOS_CONTROL_CAPTURE_MIRROR not found");
         return RC_OK;
     }
-    jpegMirror_ = entry.data.u8[0];
-    CAMERA_LOGI("ConfigJpegMirror is = %{public}d", jpegMirror_);
+    captureMirror_ = entry.data.u8[0];
+    CAMERA_LOGI("ConfigCaptureMirror is = %{public}d", captureMirror_);
     return RC_OK;
 }
 
@@ -456,11 +314,12 @@ RetCode CodecNode::Config(const int32_t streamId, const CaptureMeta& meta)
         return RC_ERROR;
     }
 
+    std::lock_guard<std::mutex> lock(settingsMutex_);
     RetCode rc = ConfigJpegOrientation(data);
 
     rc = ConfigJpegQuality(data);
 
-    rc = ConfigJpegMirror(data);
+    rc = ConfigCaptureMirror(data);
     return rc;
 }
 
@@ -510,76 +369,17 @@ JpegEncodecFunc* CodecNode::DlDlsymJpegEncodecFunc()
     return jpegencodecfunctmp;
 }
 
-void CodecNode::SetJpegTransformParams(CameraId cameraId, JpgOpMean& mean)
+void CodecNode::SetJpegTransformParams(const CaptureTransform& transform, JpgOpMean& mean)
 {
-    if (cameraId == CAMERA_FIRST) {
-        // Front camera transformation
-        if (jpegRotation_ == ROTATION_90) {
-            mean.rotation = 1;
-        } else if (jpegRotation_ == ROTATION_180) {
-            mean.rotation = ROTATION_0;
-        } else if (jpegRotation_ == ROTATION_270) {
-            mean.flip = 1;
-            mean.mirror = 1;
-            mean.rotation = 1;
-        } else {
-            mean.flip = 1;
-            mean.rotation = ROTATION_0;
-            mean.mirror = 1;
-        }
-    } else {
-        // Back camera transformation
-        if (jpegMirror_) {
-            SetJpegTransformWithMirror(mean);
-        } else {
-            SetJpegTransformWithoutMirror(mean);
-        }
-    }
+    // The JPEG hardware applies flip and mirror after its clockwise quarter turn.
+    // Only the front MIPI module needs a 180 degree mounting correction.
+    const bool reverse = (transform.jpegRotation >= ROTATION_180) != transform.front;
+    mean.rotation = transform.jpegRotation == ROTATION_90 || transform.jpegRotation == ROTATION_270;
+    mean.flip = reverse;
+    mean.mirror = reverse != transform.mirror;
 }
 
-void CodecNode::SetJpegTransformWithMirror(JpgOpMean& mean)
-{
-    if (jpegRotation_ == ROTATION_90) {
-        mean.flip = 1;
-        mean.rotation = 1;
-        mean.mirror = 0;
-    } else if (jpegRotation_ == ROTATION_180) {
-        mean.flip = 0;
-        mean.rotation = ROTATION_0;
-        mean.mirror = 1;
-    } else if (jpegRotation_ == ROTATION_270) {
-        mean.flip = 0;
-        mean.rotation = 1;
-        mean.mirror = 1;
-    } else {
-        mean.flip = 1;
-        mean.rotation = ROTATION_0;
-        mean.mirror = 0;
-    }
-}
-
-void CodecNode::SetJpegTransformWithoutMirror(JpgOpMean& mean)
-{
-    if (jpegRotation_ == ROTATION_90) {
-        mean.flip = 1;
-        mean.rotation = 1;
-        mean.mirror = 1;
-    } else if (jpegRotation_ == ROTATION_180) {
-        mean.flip = 0;
-        mean.rotation = ROTATION_0;
-        mean.mirror = 0;
-    } else if (jpegRotation_ == ROTATION_270) {
-        mean.flip = 0;
-        mean.rotation = 1;
-        mean.mirror = 0;
-    } else {
-        mean.flip = 1;
-        mean.rotation = ROTATION_0;
-        mean.mirror = 1;
-    }
-}
-
-void CodecNode::Yuv420ToJpegWithUnisoc(std::shared_ptr<IBuffer>& buffer)
+void CodecNode::Yuv420ToJpegWithUnisoc(std::shared_ptr<IBuffer>& buffer, const CaptureTransform& transform)
 {
     if (buffer == nullptr) {
         return;
@@ -587,215 +387,279 @@ void CodecNode::Yuv420ToJpegWithUnisoc(std::shared_ptr<IBuffer>& buffer)
 
     if (jpegencodecfunc == nullptr) {
         jpegencodecfunc = DlDlsymJpegEncodecFunc();
-        if (jpegencodecfunc == nullptr) {
-            buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
-            return;
-        }
+    }
+    const size_t frameSize = GetYuv420Size(*buffer);
+    if (jpegencodecfunc == nullptr || frameSize == 0) {
+        buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
+        return;
     }
 
-    JpgOpMean mean = {};
-    YuvbufFrm src = {};
-    YuvbufFrm dst = {};
-
-    // Initialize JPG encoding parameters
-    mean.sliceHeight = 0;
-    mean.sliceMode = 0;
-    mean.isThumb = 0;
+    JpgOpMean mean {};
     mean.isSync = 1;
     mean.qualityLevel = HIGHQUALITYJPEG;
-    mean.mirror = 0;
-    mean.flip = 0;
+    SetJpegTransformParams(transform, mean);
 
-    CameraId cameraId = ConvertCameraId(cameraId_);
-    CAMERA_LOGE("Yuv420ToJpegWithUnisoc cameraId=%{public}d, jpegRotation_=%{public}d, jpegMirror_=%{public}d",
-        cameraId, jpegRotation_, jpegMirror_);
-
-    SetJpegTransformParams(cameraId, mean);
-
-    // Configure source YUV frame
+    YuvbufFrm src {};
     src.fmt = JPEGENC_YUV_420;
     src.size.width = buffer->GetWidth();
     src.size.height = buffer->GetHeight();
-    src.addrPhy.addrY = 0;
-    src.addrPhy.addrU = buffer->GetWidth() * buffer->GetHeight();
+    src.addrPhy.addrU = src.size.width * src.size.height;
     src.dataEnd.yEndian = 1;
     src.dataEnd.uvEndian = YUV420UVENDIAN;
-
-    // Configure destination frame
-    dst.addrPhy.addrY = 0;
-    dst.bufSize = buffer->GetWidth() * buffer->GetHeight() * YUV420SIZEUP / YUV420SIZEDOWN;
-
-    if (mean.rotation == 0) {
-        dst.size.width = buffer->GetWidth();
-        dst.size.height = buffer->GetHeight();
-    } else {
-        dst.size.width = buffer->GetHeight();
-        dst.size.height = buffer->GetWidth();
-    }
-
-    // Perform JPEG encoding
-    int jpegLength = 0;
-    if (jpegencodecfunc(mean, src, dst, buffer->GetVirAddress()) == 0) {
-        jpegLength = dst.bufSize;
-    } else {
+    YuvbufFrm dst {};
+    dst.bufSize = static_cast<uint32_t>(frameSize);
+    dst.size.width = mean.rotation ? src.size.height : src.size.width;
+    dst.size.height = mean.rotation ? src.size.width : src.size.height;
+    if (jpegencodecfunc(mean, src, dst, buffer->GetVirAddress()) != 0 || dst.bufSize == 0 || dst.bufSize > frameSize) {
         buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
+        return;
     }
-
-    buffer->SetSize(jpegLength);
-    buffer->SetEsFrameSize(jpegLength);
+    // Capture buffers are returned to the source pool. Keep their allocation
+    // size so the next raw or compressed frame can reuse the same storage.
+    buffer->SetEsFrameSize(static_cast<int32_t>(dst.bufSize));
 }
 
-static void SetInput(MMInputParams &input, int width, int height)
+// Use the resolution tiers from recorder_configs.xml as bitrate targets for
+// the board encoder. Round intermediate sizes up and cap larger frames at FHD.
+static constexpr uint32_t GetH264Bitrate(uint32_t width, uint32_t height)
 {
-    memset_s(&input, sizeof(input), 0, sizeof(MMInputParams));
+    struct Profile {
+        uint32_t pixels;
+        uint32_t bitsPerSecond;
+    };
+    constexpr Profile profiles[] = {
+        {176 * 144, 192000},
+        {320 * 240, 1200000},
+        {352 * 288, 1536000},
+        {640 * 480, 5000000},
+        {1280 * 720, 12000000},
+    };
+    constexpr uint32_t fullHdBitrate = 17000000;
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    for (const auto& profile : profiles) {
+        if (pixels <= profile.pixels) {
+            return profile.bitsPerSecond;
+        }
+    }
+    return fullHdBitrate;
+}
+
+static void SetInput(MMInputParams& input, uint32_t width, uint32_t height)
+{
     input.width = width;
     input.height = height;
     input.format = H264;
-    input.framerate = MAXFRAMERATE;
+    input.framerate = DEFAULT_FRAME_RATE;
     input.maxKeyInterval = MAXKEYINTERVAL;
     input.cbr = 1;
-    input.bitrate = BITRATE;
+    input.bitrate = GetH264Bitrate(width, height);
     input.qp = QP;
     input.yuvFormat = MMENC_YUV420SP_NV21;
     input.vsp = MMENC_VSP;
     input.fbcMode = FBC_NONE;
     input.orgHeight = input.height;
     input.orgWidth = input.width;
-
-    return;
 }
 
-RetCode CodecNode::ApplyH264Transform(std::unique_ptr<u_char[]>& bufferRotate, std::shared_ptr<IBuffer>& buffer,
-    int32_t rotation, bool mirror, const std::string& cameraId)
+bool CodecNode::StartH264(IBuffer& buffer, uint32_t& headerSize)
 {
-    uint32_t bufferSize = buffer->GetWidth() * buffer->GetHeight() * YUV420SIZEUP / YUV420SIZEDOWN;
-
-    if (!bufferRotate) {
-        bufferRotate = std::make_unique<u_char[]>(bufferSize);
-        if (!bufferRotate) {
-            CAMERA_LOGE("Failed to allocate rotation buffer");
-            return RC_ERROR;
-        }
+    auto* data = static_cast<char*>(buffer.GetVirAddress());
+    if (encoder_->VspStart(&input_, data, headerSize) < 0) {
+        CAMERA_LOGE("VspStart failed");
+        encoder_.reset();
+        return false;
     }
-
-    if (ConvertCameraId(cameraId) == CAMERA_FIRST) {
-        return RC_OK;
+    encoderStarted_ = true;
+    waitingForKey_ = true;
+    if (headerSize > buffer.GetSize() || headerSize > INT32_MAX) {
+        CAMERA_LOGE("Invalid AVC header size %{public}u", headerSize);
+        ResetH264Locked();
+        return false;
     }
-
-    if (mirror) {
-        if (rotation == ROTATION_90 || rotation == ROTATION_270) {
-            Yuv420RotVMirror(bufferRotate.get(), static_cast<u_char*>(buffer->GetVirAddress()),
-                             buffer->GetWidth(), buffer->GetHeight());
-        } else {
-            Yuv420RotHMirror(bufferRotate.get(), static_cast<u_char*>(buffer->GetVirAddress()),
-                             buffer->GetWidth(), buffer->GetHeight());
-        }
-    } else if (rotation != ROTATION_270 && rotation != ROTATION_90) {
-        Yuv420spRot180(bufferRotate.get(), static_cast<u_char*>(buffer->GetVirAddress()),
-                       buffer->GetWidth(), buffer->GetHeight());
-    } else {
-        // 不需要变换的情况
-        return RC_OK;
-    }
-
-    if (memcpy_s(buffer->GetVirAddress(), bufferSize, bufferRotate.get(), bufferSize) != EOK) {
-        CAMERA_LOGE("memcpy_s failed in ApplyH264Transform");
-        return RC_ERROR;
-    }
-
-    return RC_OK;
+    return true;
 }
 
-int CodecNode::Yuv420ToH264WithUnisoc(std::shared_ptr<IBuffer>& buffer, const uint32_t& frameSize)
+void CodecNode::ResetH264Locked()
 {
-    if (buffer == nullptr) {
-        CAMERA_LOGE("Input buffer is null");
-        return -1;
-    }
-
-    if (ApplyH264Transform(bufferRotatePtr_, buffer, jpegRotation_, jpegMirror_, cameraId_) != RC_OK) {
-        return -1;
-    }
-
-    if (h264Encoder == nullptr) {
-        CAMERA_LOGE("H264 Encoder is not initialized");
-        return -1;
-    }
-
-    MMInputParams input;
-    if (memset_s(&input, sizeof(input), 0, sizeof(MMInputParams)) != EOK) {
-        CAMERA_LOGE("memset_s failed");
-        return -1;
-    }
-
-    SetInput(input, buffer->GetWidth(), buffer->GetHeight());
-    if (status == 0) {
-        status = 1;
-        if (h264Encoder->VspStart(&input, reinterpret_cast<char*>(buffer->GetVirAddress()), frameSize) < 0) {
-            CAMERA_LOGE("VspStart failed");
-            return -1;
+    if (encoderStarted_) {
+        if (encoder_->VspStop() != 0) {
+            CAMERA_LOGE("VspStop failed");
         }
-        startflag = 1;
+        encoderStarted_ = false;
     }
-    int type = 0;
-    int ret = h264Encoder->VspEnc(&input, reinterpret_cast<char*>(buffer->GetVirAddress()), frameSize, type);
-    if (ret == 0) {
-        if (type == 0) {
-            buffer->SetEsKeyFrame(1);
-            startflag = 0;
-        } else {
-            if (startflag == 1) {
-                buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
-            }
-            buffer->SetEsKeyFrame(0);
-        }
-    } else {
-        CAMERA_LOGE("VspEnc failed with ret: %{public}d", ret);
-        buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
-        buffer->SetEsKeyFrame(0);
-    }
-    return ret;
+    encoder_.reset();
+    batch_.reset();
+    waitingForRate_ = false;
+    batchDisabled_ = false;
+    encodingCapture_ = -1;
+}
+
+void CodecNode::StopH264()
+{
+    requestedCapture_ = -1;
+    std::lock_guard<std::mutex> lock(encoderMutex_);
+    ResetH264Locked();
 }
 
 static uint64_t GetPts()
 {
     constexpr uint32_t secToNs = 1000000000;
     struct timespec timestamp = {0, 0};
-    clock_gettime(CLOCK_MONOTONIC, &timestamp);
+    if (clock_gettime(CLOCK_MONOTONIC, &timestamp) != 0) {
+        CAMERA_LOGE("Failed to read the recording timestamp");
+        return 0;
+    }
     uint64_t time = static_cast<uint64_t>(timestamp.tv_sec) * secToNs +
                     static_cast<uint64_t>(timestamp.tv_nsec);
     return time;
 }
 
-void DumpBuffer(const void *bufStart, const uint32_t size, const char *name)
+bool CodecNode::ConfigureH264(IBuffer& buffer)
 {
-    constexpr uint32_t pathLen = 128;
-    char path[pathLen] = {0};
-    char prefix[] = "/data/";
-    FILE *imgFD = nullptr;
-    int ret;
+    std::shared_ptr<INode> source;
+    {
+        std::lock_guard<std::mutex> lock(uvcMutex_);
+        source = uvcInput_.lock();
+    }
+    const uint32_t fps = source ? Uvc::CaptureFrameRate(*source) : 0;
+    if (source && fps == 0 && !waitingForRate_) {
+        // Without preview the first capture has no preceding DQBUF timestamp.
+        waitingForRate_ = true;
+        return false;
+    }
+    input_ = {};
+    SetInput(input_, buffer.GetWidth(), buffer.GetHeight());
+    constexpr uint32_t highRateThreshold = 45;
+    constexpr uint32_t highRate = 60;
+    constexpr uint32_t fullHdWidth = 1920;
+    constexpr uint32_t fullHdHeight = 1080;
+    if (fps >= highRateThreshold && input_.width <= fullHdWidth && input_.height <= fullHdHeight) {
+        input_.framerate = highRate;
+        if (!batchDisabled_ && input_.width == fullHdWidth && input_.height == fullHdHeight) {
+            batch_ = Uvc::AvcBatch::Create({input_.width, input_.height}, input_.framerate,
+                input_.bitrate, input_.maxKeyInterval);
+        }
+    }
+    if (!batch_) {
+        encoder_.reset(CreateAvcH264EncInterface());
+        if (!encoder_) {
+            return false;
+        }
+    }
+    CAMERA_LOGI("H264 %{public}ux%{public}u rate=%{public}u GOP=%{public}u bitrate=%{public}u batch=%{public}d",
+        input_.width, input_.height, input_.framerate, input_.maxKeyInterval, input_.bitrate, batch_ ? 2 : 1);
+    return true;
+}
 
-    struct timeval start = {};
-    gettimeofday(&start, nullptr);
-    ret = sprintf_s(path, sizeof(path), "%s%s%ld.raw", prefix, name, start.tv_usec);
-    if (ret < 0) {
-        CAMERA_LOGE("demo test:sprintf_s error .....\n");
+bool CodecNode::EncodeH264(IBuffer& buffer, const CaptureTransform& transform)
+{
+    std::lock_guard<std::mutex> lock(encoderMutex_);
+    const uint64_t pts = GetPts();
+    const int32_t captureId = buffer.GetCaptureId();
+    if (pts == 0 || captureId != requestedCapture_ || GetYuv420Size(buffer) == 0) {
+        return false;
+    }
+    if (encodingCapture_ != captureId) {
+        ResetH264Locked();
+        encodingCapture_ = captureId;
+    }
+    if (!batch_ && !encoder_ && !ConfigureH264(buffer)) {
+        return false;
+    }
+    if (input_.width != buffer.GetWidth() || input_.height != buffer.GetHeight()) {
+        CAMERA_LOGE("AVC input dimensions changed during capture");
+        return false;
+    }
+    // Keep the negotiated video geometry. The recorder owns display rotation.
+    if (transform.mirror) {
+        Mirror420SpHorizontally(static_cast<uint8_t*>(buffer.GetVirAddress()), buffer.GetWidth(), buffer.GetHeight());
+    }
+    if (batch_) {
+        const auto result = batch_->Encode(buffer, pts);
+        if (result == Uvc::AvcBatch::Result::FAILED) {
+            CAMERA_LOGE("Dual-frame AVC encode failed, switching to single-frame encoding");
+            batch_.reset();
+            batchDisabled_ = true;
+        }
+        return result == Uvc::AvcBatch::Result::READY;
+    }
+    return EncodeSingleH264(buffer, pts);
+}
+
+bool CodecNode::EncodeSingleH264(IBuffer& buffer, uint64_t pts)
+{
+    uint32_t bytes = 0;
+    if (!encoderStarted_ && !StartH264(buffer, bytes)) {
+        return false;
+    }
+    int type = 0;
+    if (encoder_->VspEnc(&input_, static_cast<char*>(buffer.GetVirAddress()), bytes, type) != 0) {
+        CAMERA_LOGE("VspEnc failed");
+        return false;
+    }
+    // Rate control can skip a frame. Do not accept a skipped picture as the first IDR.
+    if (bytes == 0 || bytes > buffer.GetSize() || bytes > INT32_MAX) {
+        return false;
+    }
+    if (type == 0) {
+        waitingForKey_ = false;
+    }
+    buffer.SetEsKeyFrame(type == 0);
+    buffer.SetEsFrameSize(static_cast<int32_t>(bytes));
+    buffer.SetEsTimestamp(pts);
+    return !waitingForKey_;
+}
+
+bool CodecNode::PrepareCodecInput(IBuffer& buffer, CaptureTransform& transform)
+{
+    std::lock_guard<std::mutex> lock(uvcMutex_);
+    const bool isUvc = !uvcInput_.expired();
+    if (buffer.GetEncodeType() != CAMERA_ENCODE_NULL) {
+        transform.front = !isUvc && ConvertCameraId(cameraId_) == CAMERA_SECOND;
+        std::lock_guard<std::mutex> settingsLock(settingsMutex_);
+        // The built-in rear camera does not support photo mirroring. The
+        // system Camera app also sends its selfie preference on rear captures.
+        const bool rearPhoto = !isUvc && !transform.front &&
+            buffer.GetEncodeType() == VDI::Camera::V1_0::ENCODE_TYPE_JPEG;
+        transform.mirror = transform.front || (!rearPhoto && captureMirror_ != 0);
+        transform.jpegRotation = jpegRotation_;
+    }
+    if (!isUvc) {
+        return true;
+    }
+    if (buffer.GetEncodeType() != CAMERA_ENCODE_NULL) {
+        const auto port = std::find_if(outPutPorts_.begin(), outPutPorts_.end(), [&buffer](const auto& out) {
+            return out->format_.bufferPoolId_ == buffer.GetPoolId();
+        });
+        if (port == outPutPorts_.end() || (*port)->format_.w_ <= 0 || (*port)->format_.h_ <= 0) {
+            CAMERA_LOGE("Missing output dimensions for UVC encoded stream %{public}d", buffer.GetStreamId());
+            buffer.SetBufferStatus(CAMERA_BUFFER_STATUS_DROP);
+            return false;
+        }
+        // The encoder consumes a packed frame at the stream dimensions. The Surface may be larger for alignment.
+        buffer.SetWidth(static_cast<uint32_t>((*port)->format_.w_));
+        buffer.SetHeight(static_cast<uint32_t>((*port)->format_.h_));
+    }
+    if (Uvc::PrepareFrameOutput(buffer, uvcScratch_)) {
+        // UVC preview is ready for delivery without the MIPI orientation transform.
+        return buffer.GetEncodeType() != CAMERA_ENCODE_NULL;
+    }
+    buffer.SetBufferStatus(CAMERA_BUFFER_STATUS_DROP);
+    return false;
+}
+
+void CodecNode::PreparePreviewBuffer(IBuffer& buffer)
+{
+    const size_t yuvLength = GetYuv420Size(buffer);
+    if (yuvLength == 0) {
+        buffer.SetBufferStatus(CAMERA_BUFFER_STATUS_DROP);
         return;
     }
-    imgFD = fopen(path, "wb");
-    if (imgFD == nullptr) {
-        ret = errno;
-        CAMERA_LOGE("demo test:fopen image file [%{public}s] error %{public}s.....\n", path, strerror(ret));
-        return;
+    buffer.SetEsFrameSize(static_cast<int32_t>(yuvLength));
+    if (ConvertCameraId(cameraId_) != CAMERA_FIRST) {
+        const size_t pixels = static_cast<size_t>(buffer.GetWidth()) * buffer.GetHeight();
+        Rotate420Sp180(static_cast<uint8_t*>(buffer.GetVirAddress()), pixels);
     }
-    CAMERA_LOGD("demo test:dumpImage %{public}s buf_start == %{public}p size == %{public}d\n", path, bufStart, size);
-
-    ret = fwrite(bufStart, size, 1, imgFD);
-    if (ret == -1) {
-        CAMERA_LOGE("demo test:write image file error %{public}s.....\n", strerror(errno));
-    }
-
-    ret = fclose(imgFD);
 }
 
 void CodecNode::DeliverBuffer(std::shared_ptr<IBuffer>& buffer)
@@ -804,18 +668,22 @@ void CodecNode::DeliverBuffer(std::shared_ptr<IBuffer>& buffer)
         CAMERA_LOGE("CodecNode::DeliverBuffer frameSpec is null");
         return;
     }
-    int32_t id = buffer->GetStreamId();
-    CAMERA_LOGD("CodecNode::DeliverBuffer StreamId %{public}d, encodetype=%{public}d", id, buffer->GetEncodeType());
+    const int32_t id = buffer->GetStreamId();
+    const auto encodeType = buffer->GetEncodeType();
+    CAMERA_LOGD("CodecNode::DeliverBuffer StreamId %{public}d, encodetype=%{public}d", id, encodeType);
     if (buffer->GetBufferStatus() != CAMERA_BUFFER_STATUS_OK) {
         CAMERA_LOGE("CodecNode BufferStatus() != CAMERA_BUFFER_STATUS_OK StreamId %{public}d", id);
         return NodeBase::DeliverBuffer(buffer);
     }
-    if (buffer->GetEncodeType() == VDI::Camera::V1_0::ENCODE_TYPE_JPEG) {
-        DumpBuffer((void*)buffer->GetVirAddress(), buffer->GetSize(), "dump_before_picture_");
+    CaptureTransform transform;
+    if (!PrepareCodecInput(*buffer, transform)) {
+        return NodeBase::DeliverBuffer(buffer);
+    }
+    if (encodeType == VDI::Camera::V1_0::ENCODE_TYPE_JPEG) {
         {
             std::lock_guard<std::mutex> guard(stillcaptureMutex_);
             if (stillcaptureok_ == 0) {
-                Yuv420ToJpegWithUnisoc(buffer);
+                Yuv420ToJpegWithUnisoc(buffer, transform);
                 stillcaptureok_ = (buffer->GetBufferStatus() == CAMERA_BUFFER_STATUS_OK) ? 1 : 0;
             } else {
                 buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
@@ -823,64 +691,35 @@ void CodecNode::DeliverBuffer(std::shared_ptr<IBuffer>& buffer)
         }
         CAMERA_LOGI("CodecNode::node codec enter jpeg,%{public}d", (int)buffer->GetSize());
         return NodeBase::DeliverBuffer(buffer);
-    } else if (buffer->GetEncodeType() == VDI::Camera::V1_0::ENCODE_TYPE_H264) {
-        nodestatus = 1;
-        uint32_t frameSize = 0;
-        Yuv420ToH264WithUnisoc(buffer, frameSize);
-        buffer->SetEsFrameSize(frameSize);
-        buffer->SetEsTimestamp(GetPts());
+    }
+    if (encodeType == VDI::Camera::V1_0::ENCODE_TYPE_H264) {
+        if (!EncodeH264(*buffer, transform)) {
+            buffer->SetBufferStatus(CAMERA_BUFFER_STATUS_INVALID);
+        }
+        // DeliverBuffer can synchronously call CancelCapture. Release encoderMutex_ first.
         return NodeBase::DeliverBuffer(buffer);
     }
-    CAMERA_LOGI("CodecNode::node buffer format = %{public}d", buffer->GetFormat());
-    int yuvLength = buffer->GetWidth() * buffer->GetHeight() * YUV420SIZEUP / YUV420SIZEDOWN;
-    buffer->SetEsFrameSize(yuvLength);
-    CameraId cameraId = ConvertCameraId(cameraId_);
-    if (cameraId != CAMERA_FIRST) {
-        if (bufferRotate_ == nullptr) {
-            bufferRotate_ = (u_char*)malloc(yuvLength);
-            if (!bufferRotate_) {
-                return;
-            }
-        }
-        Yuv420spRot180(bufferRotate_, (u_char*)buffer->GetVirAddress(), buffer->GetWidth(), buffer->GetHeight());
-        memcpy_s((void*)buffer->GetVirAddress(), buffer->GetSize(), (void*)bufferRotate_, yuvLength);
-    }
+    PreparePreviewBuffer(*buffer);
     NodeBase::DeliverBuffer(buffer);
 }
 
 RetCode CodecNode::Capture(const int32_t streamId, const int32_t captureId)
 {
     (void)streamId;
-    (void)captureId;
+    requestedCapture_ = captureId;
     CAMERA_LOGV("CodecNode::Capture streamid = %{public}d, captureid = %{public}d", streamId, captureId);
     return RC_OK;
 }
 
 RetCode CodecNode::CancelCapture(const int32_t streamId)
 {
-    int ret = RC_OK;
     CAMERA_LOGI("CodecNode::CancelCapture streamid = %{public}d", streamId);
-    if (nodestatus == 1) {
-        if (status == 1) {
-            status = 0;
-            CAMERA_LOGI("CodecNode::CancelCapture 1 streamid = %{public}d",
-                        streamId);
-            if (h264Encoder != nullptr) {
-                h264Encoder->VspStop();
-            } else {
-                CAMERA_LOGE("CodecNode::CancelCapture h264Encoder is null");
-                ret = -1;
-            }
-            CAMERA_LOGI("CodecNode::CancelCapture 2 streamid = %{public}d",
-                        streamId);
-        }
-        nodestatus = 0;
-    }
+    StopH264();
     {
         std::lock_guard<std::mutex> guard(stillcaptureMutex_);
         stillcaptureok_ = 0;
     }
-    return ret;
+    return RC_OK;
 }
 
 REGISTERNODE(CodecNode, {"Codec"})

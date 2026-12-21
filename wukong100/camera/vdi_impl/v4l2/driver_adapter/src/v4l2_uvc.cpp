@@ -15,7 +15,14 @@
 
 #include "v4l2_uvc.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <iterator>
 #include <mutex>
+#include <poll.h>
 
 #include "securec.h"
 #include "v4l2_control.h"
@@ -23,8 +30,47 @@
 #include "v4l2_fileformat.h"
 
 namespace OHOS::Camera {
-static bool g_uvcDetectEnable = false;
-static std::mutex g_uvcDetectLock;
+namespace {
+std::atomic<bool> g_uvcDetectEnable {false};
+constexpr char UVC_DRIVER[] = "uvcvideo";
+constexpr char VIDEO_PREFIX[] = "video";
+constexpr size_t VIDEO_PREFIX_LENGTH = sizeof(VIDEO_PREFIX) - 1;
+
+bool IsUvcCapture(const v4l2_capability& cap)
+{
+    const uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) != 0 ? cap.device_caps : cap.capabilities;
+    return strncmp(reinterpret_cast<const char*>(cap.driver), UVC_DRIVER, sizeof(cap.driver)) == 0 &&
+        (caps & V4L2_CAP_STREAMING) != 0 && (caps & (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE)) != 0;
+}
+
+std::string MatchUvcDevice(const std::string& name, const std::string& path, bool added)
+{
+    std::lock_guard<std::mutex> lock(HosV4L2Dev::deviceFdLock_);
+    auto& devices = HosV4L2Dev::deviceMatch;
+    if (!added) {
+        const auto found = devices.find(name);
+        if (found == devices.end() || found->second != path) {
+            return {};
+        }
+        devices.erase(found);
+        return name;
+    }
+    const auto sameNode = [&name, &path](const auto& entry) {
+        return entry.first.rfind(name, 0) == 0 && entry.second == path;
+    };
+    if (std::any_of(devices.begin(), devices.end(), sameNode)) {
+        return {};
+    }
+    for (int index = 0; index < MAXUVCNODE; ++index) {
+        const std::string candidate = index == 0 ? name : name + std::to_string(index);
+        if (devices.emplace(candidate, path).second) {
+            return candidate;
+        }
+    }
+    return {};
+}
+} // namespace
+
 HosV4L2UVC::HosV4L2UVC() {}
 HosV4L2UVC::~HosV4L2UVC() {}
 
@@ -32,137 +78,61 @@ void HosV4L2UVC::V4L2UvcSearchCapability(const std::string devName,
                                          const std::string v4l2Device,
                                          bool inOut)
 {
-    if (devName.length() == 0 || v4l2Device.length() == 0) {
-        CAMERA_LOGE(
-            "UVC:V4L2UvcSearchCapability devName or v4l2Device is null");
+    control_.clear();
+    format_.clear();
+    if (!inOut || devName.empty() || v4l2Device.empty()) {
+        return;
+    }
+    char absPath[PATH_MAX] = {};
+    if (realpath(v4l2Device.c_str(), absPath) == nullptr) {
+        CAMERA_LOGE("UVC realpath failed");
+        return;
+    }
+    auto& adapter = HosV4L2Dev::GetUvcAdapter();
+    HosFileFormat fileFormat(&adapter);
+    const int fd = fileFormat.V4L2OpenDevice(absPath);
+    if (fd < 0) {
+        return;
     }
 
-    std::vector<DeviceControl>().swap(control_);
-    std::vector<DeviceFormat>().swap(format_);
-
-    if (inOut) {
-        char* name = nullptr;
-        char absPath[PATH_MAX] = {0};
-
-        name = realpath(v4l2Device.c_str(), absPath);
-        if (name == nullptr) {
-            CAMERA_LOGE("UVC:V4L2UvcMatchDev realpath error\n");
-            return;
-        }
-        int fd = open(name, O_RDWR | O_NONBLOCK, 0);
-        free(name);
-        if (fd < 0) {
-            CAMERA_LOGE(
-                "UVC:V4L2UvcSearchCapability open %{public}s name %{public}s "
-                "error\n",
-                v4l2Device.c_str(), devName.c_str());
-        } else {
-            std::shared_ptr<HosFileFormat> fileFormat = nullptr;
-            fileFormat = std::make_shared<HosFileFormat>();
-            if (fileFormat == nullptr) {
-                CAMERA_LOGE(
-                    "UVC:V4L2UvcMatchDev fileFormat make_shared is NULL\n");
-            } else {
-                fileFormat->V4L2GetFmtDescs(fd, format_);
-            }
-
-            std::shared_ptr<HosV4L2Control> control = nullptr;
-            control = std::make_shared<HosV4L2Control>();
-            if (control == nullptr) {
-                CAMERA_LOGE(
-                    "UVC:V4L2UvcMatchDev control make_shared is NULL\n");
-            } else {
-                control->V4L2GetControls(fd, control_);
-            }
-            close(fd);
-        }
+    HosV4L2Control control(&adapter);
+    if (fileFormat.V4L2GetFmtDescs(fd, format_) != RC_OK || control.V4L2GetControls(fd, control_) != RC_OK) {
+        CAMERA_LOGW("Failed to query UVC capabilities");
     }
+    fileFormat.V4L2CloseDevice(fd);
 }
 
 void HosV4L2UVC::V4L2UvcMatchDev(const std::string name, const std::string v4l2Device, bool inOut)
 {
-    std::pair<std::map<std::string, std::string>::iterator, bool> iter;
-    constexpr uint32_t nameSize = 16;
-    char devName[nameSize] = {0};
-
-    CAMERA_LOGD("UVC:V4L2UvcMatchDev name %{public}s v4l2Device %{public}s inOut = %{public}d\n",
-        name.c_str(), v4l2Device.c_str(), inOut);
-
-    if ((sprintf_s(devName, sizeof(devName), "%s", name.c_str())) < 0) {
-        CAMERA_LOGE("%{public}s: sprintf devName failed", __func__);
+    V4L2UvcSearchCapability(name, v4l2Device, inOut);
+    if (inOut && (control_.empty() || format_.empty())) {
+        CAMERA_LOGW("UVC %{public}s has no usable controls or capture formats", v4l2Device.c_str());
         return;
     }
 
-    if (!inOut) {
-        CAMERA_LOGD("UVC: HosV4L2Dev::deviceMatch.erase: %{public}s devName %{public}s\n", v4l2Device.c_str(), devName);
-        std::lock_guard<std::mutex> l(HosV4L2Dev::deviceFdLock_);
-        HosV4L2Dev::deviceMatch.erase(std::string(devName));
-        V4L2UvcSearchCapability(std::string(devName), v4l2Device, inOut);
-        uvcCallbackFun_(std::string(devName), control_, format_, inOut);
-        return;
+    const auto deviceName = MatchUvcDevice(name, v4l2Device, inOut);
+    if (!deviceName.empty()) {
+        uvcCallbackFun_(deviceName, control_, format_, inOut);
     }
-
-    std::lock_guard<std::mutex> l(HosV4L2Dev::deviceFdLock_);
-    iter = HosV4L2Dev::deviceMatch.insert(std::make_pair(std::string(devName), v4l2Device));
-    if (!iter.second) {
-        for (int i = 1; i < MAXUVCNODE; i++) {
-            if ((sprintf_s(devName, sizeof(devName), "%s%d", devName, i)) < 0) {
-                CAMERA_LOGE("%{public}s: sprintf devName failed", __func__);
-                    return;
-            }
-            std::lock_guard<std::mutex> l(HosV4L2Dev::deviceFdLock_);
-            iter = HosV4L2Dev::deviceMatch.insert(std::make_pair(std::string(devName), v4l2Device));
-            if (iter.second) {
-                CAMERA_LOGD("UVC:V4L2UvcMatchDev::deviceMatch.insert: %{public}s devName %{public}s i %{public}d\n",
-                    v4l2Device.c_str(), devName, i);
-                break;
-            }
-        }
-    }
-
-    V4L2UvcSearchCapability(std::string(devName), v4l2Device, inOut);
-    uvcCallbackFun_(std::string(devName), control_, format_, inOut);
 }
 
 RetCode HosV4L2UVC::V4L2UvcGetCap(const std::string v4l2Device,
                                   struct v4l2_capability& cap)
 {
-    int fd = 0;
-    int rc = 0;
-    char* devName = nullptr;
-    char absPath[PATH_MAX] = {0};
-
-    devName = realpath(v4l2Device.c_str(), absPath);
-    if (devName == nullptr) {
-        CAMERA_LOGE(
-            "UVC:V4L2UvcGetCap realpath error v4l2Device == %{public}s\n",
-            v4l2Device.c_str());
+    char absPath[PATH_MAX] = {};
+    if (realpath(v4l2Device.c_str(), absPath) == nullptr) {
+        CAMERA_LOGE("UVC realpath failed");
         return RC_ERROR;
     }
-
-    fd = open(devName, O_RDWR | O_NONBLOCK, 0);
-    free(devName);
+    auto& adapter = HosV4L2Dev::GetUvcAdapter();
+    HosFileFormat fileFormat(&adapter);
+    const int fd = fileFormat.V4L2OpenDevice(absPath);
     if (fd < 0) {
-        CAMERA_LOGE("UVC:ERROR opening V4L2 interface for %{public}s\n",
-                    v4l2Device.c_str());
         return RC_ERROR;
     }
-
-    rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCAP, &cap);
-    if (rc < 0) {
-        CAMERA_LOGE("UVC:%{public}s V4L2EnmeDevices VIDIOC_QUERYCAP error\n",
-                    v4l2Device.c_str());
-        close(fd);
-        return RC_ERROR;
-    }
-    close(fd);
-
-    if (!((cap.capabilities & V4L2_CAP_VIDEO_CAPTURE) &&
-          (cap.capabilities & V4L2_CAP_STREAMING))) {
-        return RC_ERROR;
-    }
-
-    return RC_OK;
+    const auto rc = adapter.ioctl(fd, VIDIOC_QUERYCAP, &cap);
+    fileFormat.V4L2CloseDevice(fd);
+    return rc == 0 && IsUvcCapture(cap) ? RC_OK : RC_ERROR;
 }
 
 RetCode HosV4L2UVC::V4L2UVCGetCapability(int fd, const std::string devName,
@@ -170,27 +140,11 @@ RetCode HosV4L2UVC::V4L2UVCGetCapability(int fd, const std::string devName,
 {
     struct v4l2_capability capability = {};
 
-    int rc = HosV4L2Dev::v4l2Handle_->ioctl(fd, VIDIOC_QUERYCAP, &capability);
-    if (rc < 0) {
+    if (HosV4L2Dev::GetUvcAdapter().ioctl(fd, VIDIOC_QUERYCAP, &capability) != 0 ||
+        !IsUvcCapture(capability) || cameraId != reinterpret_cast<const char*>(capability.driver)) {
         return RC_ERROR;
     }
-
-    if (!((capability.capabilities & V4L2_CAP_VIDEO_CAPTURE) &&
-          (capability.capabilities & V4L2_CAP_STREAMING))) {
-        return RC_ERROR;
-    }
-
-    if (cameraId != std::string((char*)capability.driver)) {
-        return RC_ERROR;
-    }
-    V4L2UvcMatchDev(std::string((char*)capability.driver), devName, true);
-
-    CAMERA_LOGD("UVC:v4l2 driver name = %{public}s\n", capability.driver);
-    CAMERA_LOGD("UVC:v4l2 capabilities = 0x{public}%{public}x\n",
-                capability.capabilities);
-    CAMERA_LOGD("UVC:v4l2 card: %{public}s\n", capability.card);
-    CAMERA_LOGD("UVC:v4l2 bus info: %{public}s\n", capability.bus_info);
-
+    V4L2UvcMatchDev(cameraId, devName, true);
     return RC_OK;
 }
 
@@ -199,9 +153,8 @@ void HosV4L2UVC::V4L2UvcEnmeDevices()
     struct stat sta = {};
     std::string name = DEVICENAMEX;
     char devName[16] = {0};
-    std::string cameraId = "uvcvideo";
-    int rc = 0;
-    int fd = 0;
+    std::string cameraId = UVC_DRIVER;
+    HosFileFormat fileFormat(&HosV4L2Dev::GetUvcAdapter());
 
     for (int j = 0; j < MAXVIDEODEVICE; ++j) {
         if ((sprintf_s(devName, sizeof(devName), "%s%d", name.c_str(), j)) <
@@ -218,19 +171,15 @@ void HosV4L2UVC::V4L2UvcEnmeDevices()
             continue;
         }
 
-        fd = open(devName, O_RDWR | O_NONBLOCK, 0);
-        if (fd == -1) {
+        const int fd = fileFormat.V4L2OpenDevice(devName);
+        if (fd < 0) {
             continue;
         }
 
-        rc = V4L2UVCGetCapability(fd, devName, cameraId);
-        if (rc == RC_ERROR) {
-            close(fd);
-            continue;
+        if (V4L2UVCGetCapability(fd, devName, cameraId) != RC_OK) {
+            CAMERA_LOGD("Skipping non-UVC capture node");
         }
-
-        close(fd);
-        break;
+        fileFormat.V4L2CloseDevice(fd);
     }
 }
 
@@ -306,116 +255,107 @@ void HosV4L2UVC::V4L2GetUsbString(std::string& action, std::string& subsystem,
 
 void HosV4L2UVC::loopUvcDevice()
 {
-    fd_set fds;
-    int rc = 0;
-    constexpr uint32_t delayTime = 200000;
-    CAMERA_LOGD("UVC:loopUVCDevice fd = %{public}d getuid() = %{public}d\n",
-                uDevFd_, getuid());
+    constexpr int pollTimeoutMs = 1000;
+    constexpr size_t bufferSize = 4096;
+    constexpr size_t deviceIndex = 0;
+    constexpr size_t stopIndex = 1;
+    pollfd fds[] {{uDevFd_, POLLIN, 0}, {eventFd_, POLLIN, 0}};
     V4L2UvcEnmeDevices();
-    int uDevFd = uDevFd_;
-    int eventFd = eventFd_;
-
-    FD_ZERO(&fds);
-    FD_SET(uDevFd, &fds);
-    FD_SET(eventFd, &fds);
     while (g_uvcDetectEnable) {
-        rc = select(((uDevFd > eventFd) ? uDevFd : eventFd) + 1, &fds, &fds,
-                    NULL, NULL);
-        if (rc > 0 && FD_ISSET(uDevFd, &fds)) {
-            usleep(delayTime);
-            constexpr uint32_t buffSize = 4096;
-            char buf[buffSize] = {};
-            unsigned int len = recv(uDevFd, buf, sizeof(buf), 0);
-            if (CheckBuf(len, buf)) {
-                return;
-            }
-        } else {
-            CAMERA_LOGD(
-                "UVC:No Device from udev_monitor_receive_device() or exit "
-                "uvcDetectEnable = %{public}d\n",
-                g_uvcDetectEnable);
+        const int ready = poll(fds, std::size(fds), pollTimeoutMs);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) {
+            continue;
         }
-        CAMERA_LOGD("UVC: device detect thread exit");
+        if (ready < 0 || fds[stopIndex].revents != 0 ||
+            (fds[deviceIndex].revents & (POLLHUP | POLLNVAL)) != 0) {
+            break;
+        }
+        char buf[bufferSize] = {};
+        sockaddr_nl sender {};
+        socklen_t senderLength = sizeof(sender);
+        const ssize_t len = recvfrom(uDevFd_, buf, sizeof(buf) - 1, MSG_DONTWAIT,
+            reinterpret_cast<sockaddr*>(&sender), &senderLength);
+        if (len > 0 && senderLength == sizeof(sender) && sender.nl_family == AF_NETLINK && sender.nl_pid == 0 &&
+            CheckBuf(static_cast<unsigned int>(len), buf) != 0) {
+            break;
+        }
     }
 }
 
 int HosV4L2UVC::CheckBuf(unsigned int len, char* buf)
 {
-    constexpr uint32_t UVC_DETECT_ENABLE = 0;
-    constexpr uint32_t UVC_DETECT_DISABLE = -1;
-    if (len > 0 && (strstr(buf, "video4linux") != nullptr)) {
-        std::lock_guard<std::mutex> lock(g_uvcDetectLock);
-        if (!g_uvcDetectEnable) {
-            return UVC_DETECT_DISABLE;
-        }
-        std::string action = "";
-        std::string subsystem = "";
-        std::string devnode = "";
-        V4L2GetUsbString(action, subsystem, devnode, buf, len);
-        UpdateV4L2UvcMatchDev(action, subsystem, devnode);
+    if (!g_uvcDetectEnable) {
+        return -1;
     }
-    return UVC_DETECT_ENABLE;
+    if (len == 0 || buf == nullptr) {
+        return 0;
+    }
+    std::string action;
+    std::string subsystem;
+    std::string devnode;
+    V4L2GetUsbString(action, subsystem, devnode, buf, len);
+    UpdateV4L2UvcMatchDev(action, subsystem, devnode);
+    return 0;
 }
 
 void HosV4L2UVC::UpdateV4L2UvcMatchDev(std::string& action,
                                        std::string& subsystem,
                                        std::string& devnode)
 {
-    int rc = 0;
-    if (subsystem != "video4linux") {
+    if (subsystem != "video4linux" || devnode.rfind(VIDEO_PREFIX, 0) != 0 || devnode.size() <= VIDEO_PREFIX_LENGTH ||
+        devnode.find_first_not_of("0123456789", VIDEO_PREFIX_LENGTH) != std::string::npos) {
         return;
     }
 
-    CAMERA_LOGD("UVC:ACTION = %{public}s, SUBSYSTEM = %{public}s, DEVNAME = %{public}s\n",
-        action.c_str(), subsystem.c_str(), devnode.c_str());
-    std::string devName = "/dev/" + devnode;
+    const std::string devName = "/dev/" + devnode;
     if (action == "remove") {
-        for (auto& itr : HosV4L2Dev::deviceMatch) {
-            if (itr.second == devName) {
-                CAMERA_LOGD("UVC:loop HosV4L2Dev::deviceMatch %{public}s\n", action.c_str());
-                V4L2UvcMatchDev(itr.first, devName, false);
-                break;
+        std::string name;
+        {
+            std::lock_guard<std::mutex> lock(HosV4L2Dev::deviceFdLock_);
+            const auto& devices = HosV4L2Dev::deviceMatch;
+            const auto found = std::find_if(devices.begin(), devices.end(), [&devName](const auto& entry) {
+                return entry.first.rfind(UVC_DRIVER, 0) == 0 && entry.second == devName;
+            });
+            if (found != devices.end()) {
+                name = found->first;
             }
         }
-    } else {
-        struct v4l2_capability cap = {};
-        rc = V4L2UvcGetCap(devName, cap);
-        if (rc == RC_ERROR) {
-            CAMERA_LOGE("UVC:lop V4L2UvcGetCap err rc %{public}d devnode = %{public}s\n", rc, devnode.c_str());
-            return;
+        if (!name.empty()) {
+            V4L2UvcMatchDev(name, devName, false);
         }
-        CAMERA_LOGD("UVC:loop HosV4L2Dev::deviceMatch %{public}s\n", action.c_str());
-        V4L2UvcMatchDev(std::string((char*)cap.driver), devName, true);
+    } else if (action == "add") {
+        // Wait for the device node only on add. Other kernel events must not delay removal.
+        constexpr auto deviceReadyDelay = std::chrono::milliseconds(200);
+        std::this_thread::sleep_for(deviceReadyDelay);
+        v4l2_capability cap {};
+        if (g_uvcDetectEnable && V4L2UvcGetCap(devName, cap) == RC_OK) {
+            V4L2UvcMatchDev(reinterpret_cast<const char*>(cap.driver), devName, true);
+        }
     }
 }
 
 void HosV4L2UVC::V4L2UvcDetectUnInit()
 {
-    int rc = 0;
-    constexpr uint32_t delayTime = 300000;
-
+    if (uvcDetectThread_ == nullptr) {
+        return;
+    }
     g_uvcDetectEnable = false;
-
-    CAMERA_LOGD("UVC:loop V4L2UvcDetectUnInit\n");
-
-    uint64_t one = 1;
-    rc = write(eventFd_, &one, sizeof(one));
-    if (rc < 0) {
-        usleep(delayTime);
-        rc = write(eventFd_, &one, sizeof(one));
+    const uint64_t stop = 1;
+    ssize_t written;
+    do {
+        written = write(eventFd_, &stop, sizeof(stop));
+    } while (written < 0 && errno == EINTR);
+    if (written != static_cast<ssize_t>(sizeof(stop))) {
+        CAMERA_LOGW("UVC eventfd wakeup failed, waiting for poll timeout");
     }
-    if (rc < 0) {
-        CAMERA_LOGD("UVC:failed to write eventfd: %{public}d\n", rc);
-    }
-
+    uvcDetectThread_->join();
+    delete uvcDetectThread_;
+    uvcDetectThread_ = nullptr;
     close(uDevFd_);
     close(eventFd_);
-
-    {
-        std::lock_guard<std::mutex> lock(g_uvcDetectLock);
-        delete uvcDetectThread_;
-        uvcDetectThread_ = nullptr;
-    }
+    uDevFd_ = -1;
+    eventFd_ = -1;
+    uvcDetectEnable_ = 0;
 }
 
 RetCode HosV4L2UVC::V4L2UvcDetectInit(UvcCallback cb)
@@ -463,11 +403,11 @@ RetCode HosV4L2UVC::V4L2UvcDetectInit(UvcCallback cb)
         CAMERA_LOGE("UVC:V4L2Detect create loopUVCDevice thread error\n");
         goto error1;
     }
-    uvcDetectThread_->detach();
     return RC_OK;
 
 error1:
     close(eventFd_);
+    uvcDetectEnable_ = 0;
     uvcCallbackFun_ = nullptr;
 error:
     close(uDevFd_);

@@ -15,7 +15,11 @@
 #define HOS_CAMERA_CODEC_NODE_H
 
 #include <atomic>
-#include <ctime>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "avch264encclient.h"
 #include "camera.h"
@@ -23,6 +27,9 @@
 #include "node_base.h"
 
 namespace OHOS::Camera {
+namespace Uvc {
+class AvcBatch;
+}
 
 enum VIDEO_RECORD_STATUS { START, ENCODING, STOP };
 
@@ -48,37 +55,49 @@ class CodecNode : public NodeBase {
     static JpegEncodecFunc* DlDlsymJpegEncodecFunc();
     static void* jpeghandler;
     static JpegEncodecFunc* jpegencodecfunc;
-    static AvcH264EncInterface* h264Encoder;
-    static void* h264Handle;
 
    private:
-    unsigned char Clip(const int value) const;
+    struct CaptureTransform {
+        bool front = false;
+        bool mirror = false;
+        uint32_t jpegRotation = 0;
+    };
+
     RetCode ConfigJpegOrientation(common_metadata_header_t* data);
     RetCode ConfigJpegQuality(common_metadata_header_t* data);
-    RetCode ConfigJpegMirror(common_metadata_header_t* data);
+    RetCode ConfigCaptureMirror(common_metadata_header_t* data);
     RetCode Config(const int32_t streamId, const CaptureMeta& meta);
-    void Yuv420ToJpegWithUnisoc(std::shared_ptr<IBuffer>& buffer);
-    int Yuv420ToH264WithUnisoc(std::shared_ptr<IBuffer>& buffer,
-                               const uint32_t& frameSize);
+    void Yuv420ToJpegWithUnisoc(std::shared_ptr<IBuffer>& buffer, const CaptureTransform& transform);
+    bool ConfigureH264(IBuffer& buffer);
+    bool EncodeH264(IBuffer& buffer, const CaptureTransform& transform);
+    bool EncodeSingleH264(IBuffer& buffer, uint64_t pts);
+    bool StartH264(IBuffer& buffer, uint32_t& headerSize);
+    void StopH264();
+    void ResetH264Locked();
 
-    void SetJpegTransformParams(CameraId cameraId, JpgOpMean& mean);
-    void SetJpegTransformWithMirror(JpgOpMean& mean);
-    void SetJpegTransformWithoutMirror(JpgOpMean& mean);
-    RetCode ApplyH264Transform(std::unique_ptr<u_char[]>& bufferRotate, std::shared_ptr<IBuffer>& buffer,
-                           int32_t rotation, bool mirror, const std::string& cameraId);
+    static void SetJpegTransformParams(const CaptureTransform& transform, JpgOpMean& mean);
+    bool PrepareCodecInput(IBuffer& buffer, CaptureTransform& transform);
+    void PreparePreviewBuffer(IBuffer& buffer);
 
-    unsigned char* previewTempBuff_ = nullptr;
-
-    std::atomic<unsigned int> status{0};
-    int nodestatus = 0;
+    std::mutex encoderMutex_;
+    std::unique_ptr<AvcH264EncInterface> encoder_;
+    std::atomic<int32_t> requestedCapture_ {-1};
+    int32_t encodingCapture_ = -1;
+    MMInputParams input_ {};
+    bool batchDisabled_ = false;
+    bool encoderStarted_ = false;
+    bool waitingForKey_ = false;
+    bool waitingForRate_ = false;
+    std::unique_ptr<Uvc::AvcBatch> batch_;
     std::vector<std::shared_ptr<IPort>> outPutPorts_;
     std::shared_ptr<IBufferPool> bufferPool_ = nullptr;
-    uint32_t jpegRotation_;
+    std::mutex settingsMutex_;
+    uint32_t jpegRotation_ = 0;
     uint32_t jpegQuality_;
-    uint8_t jpegMirror_ = 0;
-    u_char* bufferRotate_ = nullptr;
-    std::unique_ptr<u_char[]> bufferRotatePtr_;
-    int startflag = 0;
+    uint8_t captureMirror_ = 0;
+    std::weak_ptr<INode> uvcInput_;
+    std::mutex uvcMutex_;
+    std::vector<uint8_t> uvcScratch_;
     std::mutex stillcaptureMutex_;
     int stillcaptureok_ = 0;
 };

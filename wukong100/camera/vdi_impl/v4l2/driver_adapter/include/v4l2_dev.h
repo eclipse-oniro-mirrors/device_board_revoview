@@ -93,6 +93,8 @@ public:
     static std::map<std::string, int> fdMatch;
     static std::mutex deviceFdLock_;
     static V4l2AdapterInterface *v4l2Handle_;
+    // Returns the shared native adapter for USB devices. Callers do not own it.
+    static V4l2AdapterInterface& GetUvcAdapter();
     static UnisocV4l2ClientFactory global_UnisocV4l2ClientFactory;
 
     static std::map<std::string, std::string> CreateDevMap()
@@ -114,6 +116,8 @@ public:
 private:
     int GetCurrentFd(const std::string& cameraID);
     void loopBuffers();
+    void PollUvcBuffers();
+    void ConfigureAdapter(V4l2AdapterInterface* adapter, v4l2_buf_type type);
     RetCode CreateEpoll(int fd, const unsigned int streamNumber);
     void EraseEpoll(int fd);
     RetCode ConfigFps(const int fd, DeviceFormat& format, V4l2FmtCmd command);
@@ -125,6 +129,8 @@ private:
     struct pollfd fds_[MAXSTREAMCOUNT];
     std::mutex pollLock_;
 
+    V4l2AdapterInterface* adapter_ = v4l2Handle_;
+    bool useNativeUvc_ = false;
     std::shared_ptr<HosV4L2Buffers> myBuffers_ = nullptr;
     std::shared_ptr<HosV4L2Streams> myStreams_ = nullptr;
     std::shared_ptr<HosFileFormat> myFileFormat_ = nullptr;
