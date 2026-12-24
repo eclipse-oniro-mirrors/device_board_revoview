@@ -16,10 +16,45 @@ import("//build/ohos.gni")
 kernel_build_script_dir = "//kernel/linux/linux-6.6"
 kernel_source_dir = "//kernel/linux/linux-6.6"
 
+kernel_object_image =
+    "$root_build_dir/kernel/OBJ/linux-6.6/arch/arm64/boot/Image"
+kernel_boot_dir = "$root_build_dir/kernel/src_tmp/linux-6.6/mkboot/dist"
+
 action("kernel") {
   script = "build_kernel.sh"
   sources = [ kernel_source_dir ]
-  outputs = [ "$root_build_dir/kernel/OBJ/linux-6.6/arch/arm64/boot/Image" ]
+  inputs = [
+    "build_kernel.sh",
+    "firmware/regulatory.db",
+    "firmware/regulatory.db.p7s",
+    "make-build.sh",
+    "make_boot.sh",
+    "make_ohos.sh",
+    "mkboot/bin/dtbTool",
+    "mkboot/bin/mkbootimg",
+    "mkboot/bin/mkdtimg",
+    "mkboot/lib64/libc++.so",
+    "wukong100_defconfig",
+    "wukong100_patch/hdf.patch",
+    "wukong100_patch/kernel_input.patch",
+    "//drivers/hdf_core/adapter/khdf/linux/patch_hdf.sh",
+    "//kernel/linux/common_modules/code_sign/apply_code_sign.sh",
+    "//kernel/linux/common_modules/container_escape_detection/apply_ced.sh",
+    "//kernel/linux/common_modules/dec/apply_dec.sh",
+    "//kernel/linux/common_modules/memory_security/apply_hideaddr.sh",
+    "//kernel/linux/common_modules/newip/apply_newip.sh",
+    "//kernel/linux/common_modules/qos_auth/apply_qos_auth.sh",
+    "//kernel/linux/common_modules/tzdriver/apply_tzdriver.sh",
+    "//kernel/linux/common_modules/ucollection/apply_ucollection.sh",
+    "//kernel/linux/common_modules/xpm/apply_xpm.sh",
+    "//kernel/linux/patches/linux-6.6/p7885_patch/kernel.patch",
+  ]
+  outputs = [
+    kernel_object_image,
+    "$kernel_boot_dir/Image",
+    "$kernel_boot_dir/ums9620-base.dtb",
+    "$kernel_boot_dir/uis7885-2h10-overlay.dtbo",
+  ]
   args = [
     rebase_path(kernel_build_script_dir, root_build_dir),
     product_name,
@@ -31,11 +66,6 @@ action("kernel") {
     args += [ "user" ]
   }
   args += [ "erofs_enable=$erofs_enable" ]
-  inputs = [
-    "build_kernel.sh",
-    "wukong100_defconfig",
-    "//kernel/linux/patches/linux-6.6/p7885_patch/kernel.patch",
-  ]
   if (erofs_enable) {
     inputs += [ "//vendor/revoview/${product_name}/overlay_config/erofs.patch" ]
   }
@@ -43,28 +73,63 @@ action("kernel") {
 
 action("make_boot_image") {
   script = "make-build.sh"
-  inputs = [ "make_boot.sh" ]
   sources = [ kernel_source_dir ]
-  outputs = [ "$root_build_dir/packages/phone/images/boot.img" ]
+  inputs = [
+    "make_boot.sh",
+    "mkboot/bin/mkbootimg",
+    "mkboot/bin/mkdtimg",
+    "mkboot/lib64/libc++.so",
+    kernel_object_image,
+    "$kernel_boot_dir/Image",
+    "$kernel_boot_dir/ums9620-base.dtb",
+    "$kernel_boot_dir/uis7885-2h10-overlay.dtbo",
+    "$root_build_dir/ramdisk.img",
+  ]
+  outputs = [
+    "$root_build_dir/packages/phone/images/boot.img",
+    "$root_build_dir/packages/phone/images/vendor_boot.img",
+    "$root_build_dir/packages/phone/images/dtb.img",
+    "$root_build_dir/packages/phone/images/dtbo.img",
+    "$kernel_boot_dir/dtb.img",
+    "$kernel_boot_dir/dtbo.img",
+  ]
   args = [
     rebase_path("$root_build_dir"),
     "ramdisk",
   ]
-
-  # must wait ramdisk image build
-  deps = [ "//build/ohos/images:make_images" ]
+  deps = [
+    ":kernel",
+    "//build/ohos/images:make_images",
+    "//build/ohos/images:phone_ramdisk_image",
+  ]
 }
 
 action("make_boot_updater_image") {
   script = "make-build.sh"
-  inputs = [ "make_boot.sh" ]
   sources = [ kernel_source_dir ]
-  outputs = [ "$root_build_dir/packages/phone/images/boot-updater.img" ]
+  inputs = [
+    "make_boot.sh",
+    "mkboot/bin/mkbootimg",
+    "mkboot/lib64/libc++.so",
+    kernel_object_image,
+    "$kernel_boot_dir/Image",
+    "$kernel_boot_dir/dtb.img",
+    "$root_build_dir/updater_ramdisk.img",
+  ]
+  outputs = [
+    "$root_build_dir/packages/phone/images/boot-updater.img",
+    "$root_build_dir/packages/phone/images/vendor_boot_updater.img",
+  ]
   args = [
     rebase_path("$root_build_dir"),
     "updater",
   ]
 
-  # must wait ramdisk image build
-  deps = [ "//build/ohos/images:make_images" ]
+  # The updater reuses the DTB image produced by the normal boot image action.
+  deps = [
+    ":kernel",
+    ":make_boot_image",
+    "//build/ohos/images:make_images",
+    "//build/ohos/images:phone_updater_ramdisk_image",
+  ]
 }
